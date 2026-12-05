@@ -1,0 +1,2015 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A table to arrange, after Cézanne</title>
+<style>
+  :root { --bg:#191817; --panel:#211f1e; --line:#35312e; --ink:#e9e3d8; --dim:#9a9187; --acc:#e0a458; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--ink);
+    font: 12px/1.35 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  #app { display:flex; height:100%; }
+  #view { position:relative; flex:1; min-width:0; overflow:hidden; }
+  canvas { display:block; width:100%; height:100%; touch-action:none; cursor:grab; }
+  canvas.carry { cursor:grabbing; }
+  #panel { width:310px; flex:none; background:var(--panel); border-left:1px solid var(--line);
+    overflow-y:auto; padding:10px 12px 30px; }
+  h1 { font-size:14px; margin:4px 0 2px; font-weight:650; }
+  .sub { color:var(--dim); margin:0 0 8px; }
+  details { border-top:1px solid var(--line); padding:6px 0 4px; }
+  summary { cursor:pointer; font-weight:600; color:var(--acc); padding:3px 0; user-select:none;
+    text-transform:uppercase; letter-spacing:.08em; font-size:10.5px; }
+  .row { display:grid; grid-template-columns: 112px 1fr 38px; gap:6px; align-items:center; min-height:24px; }
+  .row label { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .row output { color:var(--dim); text-align:right; font-variant-numeric:tabular-nums; }
+  .row.wide { grid-template-columns: 112px 1fr; }
+  input[type=range] { width:100%; margin:0; accent-color:var(--acc); height:16px; }
+  select, button { width:100%; background:#2c2927; color:var(--ink); border:1px solid var(--line);
+    border-radius:4px; padding:3px 5px; font:inherit; }
+  button { cursor:pointer; } button:hover { border-color:var(--acc); }
+  input[type=checkbox] { accent-color:var(--acc); justify-self:start; margin:0; }
+  .hint { color:var(--dim); margin:2px 0 6px; }
+  .pal h2 { font-size:11px; font-weight:600; color:var(--dim); margin:7px 0 4px; }
+  .pal button { width:auto; display:inline-flex; align-items:center; gap:6px; margin:0 4px 4px 0; padding:3px 8px 3px 6px;
+    touch-action:none; user-select:none; cursor:grab; }
+  .pal i { width:11px; height:11px; border-radius:50%; flex:none; box-shadow:inset 0 0 0 1px rgba(0,0,0,.35); }
+  #help { position:absolute; left:12px; top:10px; right:12px; color:rgba(255,255,255,.62); pointer-events:none;
+    text-shadow:0 1px 2px rgba(0,0,0,.7); line-height:1.5; }
+  #help b { color:rgba(255,255,255,.85); font-weight:600; }
+  #say { position:absolute; left:12px; bottom:10px; color:#fff; pointer-events:none; text-shadow:0 1px 3px rgba(0,0,0,.8);
+    font-size:13px; opacity:0; transition:opacity .4s; }
+  #snd { position:absolute; right:12px; bottom:10px; color:rgba(255,255,255,.75); pointer-events:none; text-shadow:0 1px 3px rgba(0,0,0,.8);
+    transition:opacity .6s; }
+  #err { position:absolute; inset:0; display:none; align-items:center; justify-content:center; padding:30px;
+    text-align:center; font-size:14px; }
+  @media (max-width: 720px) {
+    #app { flex-direction:column; } #panel { width:auto; height:46%; border-left:0; border-top:1px solid var(--line); }
+  }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="view">
+    <canvas id="c"></canvas>
+    <div id="help"><b>Drag a thing</b> to carry it (wheel: higher / lower) · <b>right-drag</b> or Q E R F: turn it · <b>P</b>: pin it where you let go · <b>Del</b>: take it away<br>
+      <b>Drag the cloth</b> to tug it into folds · drag empty space: look around · shift-drag: move the light · wheel: zoom</div>
+    <div id="say"></div>
+    <div id="snd"></div>
+    <div id="err"></div>
+  </div>
+  <div id="panel">
+    <h1>A table to arrange, after Cézanne</h1>
+    <p class="sub">Drag things from the cupboard onto the table, or click one to drop it. Everything is simulated - fruit rolls and settles into the folds of the cloth, bowls can be filled and carried - everything is painted with brushstroke-sampled normals, and everything sounds like what it is made of.</p>
+    <details open class="pal" id="pal"><summary>Cupboard</summary></details>
+    <div id="ui"></div>
+  </div>
+</div>
+
+<script>
+'use strict';
+// ───────────────────────────── physics ─────────────────────────────
+// A small position-based (XPBD, many substeps) solver written for this scene:
+//  · rigid bodies carry a shell of collision spheres and a signed distance field (a union of spheres,
+//    and for anything turned on a wheel an exact distance field of its profile - so bowls are really hollow);
+//    contacts are "spheres of A against the distance field of B", with Coulomb friction
+//  · cloths are particle grids (stretch / shear / bend constraints, crease memory, self collision),
+//    coupled both ways to the rigid bodies
+const TAU = Math.PI * 2;
+function mulberry32(a) { return function () { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a);
+  t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+const hsh = (i, j) => { const s = Math.sin(i * 127.1 + j * 311.7) * 43758.5453; return s - Math.floor(s); };
+function noise2(x, y) { const i = Math.floor(x), j = Math.floor(y); let fx = x - i, fy = y - j;
+  fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy);
+  return (hsh(i, j) * (1 - fx) + hsh(i + 1, j) * fx) * (1 - fy) + (hsh(i, j + 1) * (1 - fx) + hsh(i + 1, j + 1) * fx) * fy; }
+const sstep = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+function norm(v) { const l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0] / l, v[1] / l, v[2] / l]; }
+function crom(pts, t) { const n = pts.length - 1, x = Math.min(Math.max(t, 0), 1) * n, i = Math.min(Math.floor(x), n - 1), f = x - i;
+  const p0 = pts[Math.max(i - 1, 0)], p1 = pts[i], p2 = pts[i + 1], p3 = pts[Math.min(i + 2, n)];
+  return [0, 1].map(k => 0.5 * (2 * p1[k] + (-p0[k] + p2[k]) * f + (2 * p0[k] - 5 * p1[k] + 4 * p2[k] - p3[k]) * f * f + (-p0[k] + 3 * p1[k] - 3 * p2[k] + p3[k]) * f * f * f)); }
+function qmul(a, b, o) { const ax = a[0], ay = a[1], az = a[2], aw = a[3], bx = b[0], by = b[1], bz = b[2], bw = b[3];
+  o[0] = aw * bx + ax * bw + ay * bz - az * by; o[1] = aw * by - ax * bz + ay * bw + az * bx;
+  o[2] = aw * bz + ax * by - ay * bx + az * bw; o[3] = aw * bw - ax * bx - ay * by - az * bz; return o; }
+function qaxis(x, y, z, a) { const s = Math.sin(a / 2); return [x * s, y * s, z * s, Math.cos(a / 2)]; }
+function qnorm(q) { const l = Math.hypot(q[0], q[1], q[2], q[3]) || 1; q[0] /= l; q[1] /= l; q[2] /= l; q[3] /= l; return q; }
+
+const TABLE_Z = 1.5, WALL_Z = -1.8;
+const PHY = { yl: 0.08, mk: 24, g: 40, sub: 12, bodies: [], cloths: [], bend: 0.85, memory: 0.25, pairs: [], frame: 0 };
+const TB = { cx: 0, cy: -2, cz: (TABLE_Z + WALL_Z) / 2, hx: 6, hy: 2, hz: (TABLE_Z - WALL_Z) / 2 };
+const RCT = 0.012, RCB = 0.016, MU_CT = 0.6, MU_CB = 0.55, MU_CC = 0.5;
+const RUB0 = 1.2e-4;      // slip per substep under which a contact counts as stuck (only the sound cares)
+let _nx = 0, _ny = 1, _nz = 0, _lx = 0, _ly = 1, _lz = 0;
+
+// table (a box) + back wall
+function sdWorld(x, y, z) {
+  const px = x - TB.cx, py = y - TB.cy, pz = z - TB.cz;
+  const qx = Math.abs(px) - TB.hx, qy = Math.abs(py) - TB.hy, qz = Math.abs(pz) - TB.hz;
+  let d;
+  if (qx <= 0 && qy <= 0 && qz <= 0) {
+    if (qy >= qx && qy >= qz) { d = qy; _nx = 0; _ny = py < 0 ? -1 : 1; _nz = 0; }
+    else if (qx >= qz) { d = qx; _nx = px < 0 ? -1 : 1; _ny = 0; _nz = 0; }
+    else { d = qz; _nx = 0; _ny = 0; _nz = pz < 0 ? -1 : 1; }
+  } else {
+    const ax = qx > 0 ? qx : 0, ay = qy > 0 ? qy : 0, az = qz > 0 ? qz : 0;
+    d = Math.hypot(ax, ay, az); _nx = (px < 0 ? -ax : ax) / d; _ny = (py < 0 ? -ay : ay) / d; _nz = (pz < 0 ? -az : az) / d;
+  }
+  const dw = z - WALL_Z; if (dw < d) { d = dw; _nx = 0; _ny = 0; _nz = 1; }
+  return d;
+}
+
+// Signed distance to a profile revolved about the y axis. poly = [[r,y]…] from the axis, round, back to the axis.
+function buildLathe(poly) {
+  let rmax = 0, ymin = 1e9, ymax = -1e9; const n = poly.length;
+  for (const p of poly) { rmax = Math.max(rmax, p[0]); ymin = Math.min(ymin, p[1]); ymax = Math.max(ymax, p[1]); }
+  function exact(r, y) { let best = 1e18, inside = false;
+    for (let i = 0; i < n - 1; i++) { const a = poly[i], b = poly[i + 1], ex = b[0] - a[0], ey = b[1] - a[1], l2 = ex * ex + ey * ey;
+      let t = l2 > 0 ? ((r - a[0]) * ex + (y - a[1]) * ey) / l2 : 0; t = t < 0 ? 0 : t > 1 ? 1 : t;
+      const dx = r - a[0] - t * ex, dy = y - a[1] - t * ey, d2 = dx * dx + dy * dy; if (d2 < best) best = d2;
+      if ((a[1] > y) !== (b[1] > y) && a[0] + (y - a[1]) / ey * ex > r) inside = !inside; }
+    const d = Math.sqrt(best); return inside ? -d : d; }
+  const h = 0.015, pad = 0.3, nr = Math.ceil((rmax + pad) / h) + 1, y0 = ymin - pad, ny = Math.ceil((ymax - ymin + 2 * pad) / h) + 1;
+  const grid = new Float32Array(nr * ny);
+  for (let j = 0; j < ny; j++) for (let i = 0; i < nr; i++) grid[j * nr + i] = exact(i * h, y0 + j * h);
+  return { poly, exact, h, nr, ny, y0, grid, rmax, ymin, ymax };
+}
+function latheEval(L, x, y, z) {
+  const r = Math.hypot(x, z), gi = r / L.h, gj = (y - L.y0) / L.h; let d, gr, gy;
+  if (gi < L.nr - 1 && gj >= 0 && gj < L.ny - 1) {
+    const i = gi | 0, j = gj | 0, fx = gi - i, fy = gj - j, o = j * L.nr + i, G = L.grid;
+    const d00 = G[o], d10 = G[o + 1], d01 = G[o + L.nr], d11 = G[o + L.nr + 1];
+    d = (d00 * (1 - fx) + d10 * fx) * (1 - fy) + (d01 * (1 - fx) + d11 * fx) * fy;
+    gr = (d10 - d00) * (1 - fy) + (d11 - d01) * fy; gy = (d01 - d00) * (1 - fx) + (d11 - d10) * fx;
+  } else { const e = 1e-3; d = L.exact(r, y); gr = L.exact(r + e, y) - d; gy = L.exact(r, y + e) - d; }
+  let l = Math.hypot(gr, gy); if (l < 1e-9) { gr = 0; gy = 1; l = 1; } gr /= l; gy /= l;
+  if (r > 1e-6) { _lx = gr * x / r; _lz = gr * z / r; } else { _lx = gr; _lz = 0; } _ly = gy;
+  return d;
+}
+function latheShell(poly, out) {            // rings of small spheres just under the surface
+  const rs = 0.02; let acc = 0, next = 0.03;
+  for (let i = 0; i < poly.length - 1; i++) { const a = poly[i], b = poly[i + 1], ex = b[0] - a[0], ey = b[1] - a[1], len = Math.hypot(ex, ey);
+    if (len < 1e-9) continue;
+    while (next <= acc + len) { const t = (next - acc) / len, cr = a[0] + t * ex + ey / len * rs, cy = a[1] + t * ey - ex / len * rs;
+      if (cr < 0.05) out.push(0, cy, 0, rs);
+      else { const m = Math.min(20, Math.max(6, Math.round(TAU * cr / 0.13))), ph = (i * 0.7) % 1;
+        for (let k = 0; k < m; k++) out.push(cr * Math.cos(TAU * (k + ph) / m), cy, cr * Math.sin(TAU * (k + ph) / m), rs); }
+      next += 0.09; }
+    acc += len; }
+}
+
+// ── rigid bodies ──
+function setR(b) { const q = b.q, x = q[0], y = q[1], z = q[2], w = q[3], R = b.R;
+  R[0] = 1 - 2 * (y * y + z * z); R[1] = 2 * (x * y - z * w); R[2] = 2 * (x * z + y * w);
+  R[3] = 2 * (x * y + z * w); R[4] = 1 - 2 * (x * x + z * z); R[5] = 2 * (y * z - x * w);
+  R[6] = 2 * (x * z - y * w); R[7] = 2 * (y * z + x * w); R[8] = 1 - 2 * (x * x + y * y); }
+function rotQ(b, tx, ty, tz) { const q = b.q, x = q[0], y = q[1], z = q[2], w = q[3];
+  q[0] = x + 0.5 * (tx * w + ty * z - tz * y); q[1] = y + 0.5 * (ty * w + tz * x - tx * z);
+  q[2] = z + 0.5 * (tz * w + tx * y - ty * x); q[3] = w + 0.5 * (-tx * x - ty * y - tz * z);
+  qnorm(q); setR(b); }
+function setW(b) { const s = b.asleep || b.pinned; b.w = s ? 0 : b.invM; b.wI = s ? 0 : b.invI; }
+function wakeBody(b) { b.asleep = false; b.sleepT = 0; setW(b); }
+function wakeAll() { for (const b of PHY.bodies) wakeBody(b); for (const c of PHY.cloths) { c.asleep = false; c.sleepT = 0; } }
+function makeBody(def, x, y, z, q) {
+  const b = { def, pos: new Float64Array([x, y, z]), pp: new Float64Array([x, y, z]), q: Float64Array.from(q || [0, 0, 0, 1]), R: new Float64Array(9),
+    vel: new Float64Array(3), omg: new Float64Array(3), dth: new Float64Array(3),
+    invM: 1 / def.mass, invI: 1 / (0.4 * def.mass * def.inR * def.inR), w: 0, wI: 0,
+    sph: def.sph, sdfSph: def.sdfSph, lathe: def.lathe || null, boundR: def.boundR, mu: def.mu, roll: def.roll,
+    asleep: false, sleepT: 0, pinned: false, held: null, touch: 0, wake: 0, onCloth: 0, spd: 0, dead: false,
+    sid: 0, snd: null, rub: 1, go: 0, cV: 0, cN: 0, cX: 0, cZ: 0, cC: null };       // (the last line is for the sound: see SND)
+  qnorm(b.q); setR(b); setW(b); PHY.bodies.push(b); return b;
+}
+function sdBody(b, x, y, z) {
+  const R = b.R, dx = x - b.pos[0], dy = y - b.pos[1], dz = z - b.pos[2];
+  const lx = R[0] * dx + R[3] * dy + R[6] * dz, ly = R[1] * dx + R[4] * dy + R[7] * dz, lz = R[2] * dx + R[5] * dy + R[8] * dz;
+  let d = 1e18, gx = 0, gy = 1, gz = 0;
+  if (b.lathe) { d = latheEval(b.lathe, lx, ly, lz); gx = _lx; gy = _ly; gz = _lz; }
+  const S = b.sdfSph;
+  for (let k = 0; k < S.length; k += 4) { const ex = lx - S[k], ey = ly - S[k + 1], ez = lz - S[k + 2], l = Math.sqrt(ex * ex + ey * ey + ez * ez), dd = l - S[k + 3];
+    if (dd < d) { d = dd; if (l > 1e-9) { gx = ex / l; gy = ey / l; gz = ez / l; } } }
+  _nx = R[0] * gx + R[1] * gy + R[2] * gz; _ny = R[3] * gx + R[4] * gy + R[5] * gz; _nz = R[6] * gx + R[7] * gy + R[8] * gz;
+  return d;
+}
+function applyP(b, rx, ry, rz, px, py, pz) {
+  if (b.w === 0) return;
+  b.pos[0] += px * b.w; b.pos[1] += py * b.w; b.pos[2] += pz * b.w;
+  const tx = (ry * pz - rz * py) * b.wI, ty = (rz * px - rx * pz) * b.wI, tz = (rx * py - ry * px) * b.wI;
+  b.dth[0] += tx; b.dth[1] += ty; b.dth[2] += tz; rotQ(b, tx, ty, tz);
+}
+function applyV(b, rx, ry, rz, px, py, pz) {
+  if (b.w === 0) return;
+  b.vel[0] += px * b.w; b.vel[1] += py * b.w; b.vel[2] += pz * b.w;
+  b.omg[0] += (ry * pz - rz * py) * b.wI; b.omg[1] += (rz * px - rx * pz) * b.wI; b.omg[2] += (rx * py - ry * px) * b.wI;
+}
+const gw = (b, rx, ry, rz, nx, ny, nz) => { const cx = ry * nz - rz * ny, cy = rz * nx - rx * nz, cz = rx * ny - ry * nx; return b.w + b.wI * (cx * cx + cy * cy + cz * cz); };
+const CAP = 8192, conA = new Array(CAP), conB = new Array(CAP), conD = new Float64Array(CAP * 10), conM = new Int32Array(CAP); let nCon = 0;
+const BT = 160, bt = new Float64Array(BT * 8), btJ = new Float64Array(BT);
+
+// All the spheres of A (indices ks, or every one) against B (null = table and wall). The contacts of one pair are found
+// first and then resolved together, each with 1/m of its correction, so that a body landing flat is not spun round.
+function contactBatch(A, B, ks) {
+  const S = A.sph, R = A.R, cnt = ks ? ks.length : S.length >> 2; let m = 0;
+  for (let q = 0; q < cnt; q++) { const k = ks ? ks[q] : q * 4, lx = S[k], ly = S[k + 1], lz = S[k + 2], rs = S[k + 3];
+    const ox = R[0] * lx + R[1] * ly + R[2] * lz, oy = R[3] * lx + R[4] * ly + R[5] * lz, oz = R[6] * lx + R[7] * ly + R[8] * lz;
+    const sd = B ? sdBody(B, A.pos[0] + ox, A.pos[1] + oy, A.pos[2] + oz) : sdWorld(A.pos[0] + ox, A.pos[1] + oy, A.pos[2] + oz);
+    if (sd >= rs || m >= BT) continue;
+    const o = m++ * 8; bt[o] = ox; bt[o + 1] = oy; bt[o + 2] = oz; bt[o + 3] = sd; bt[o + 4] = rs; bt[o + 5] = _nx; bt[o + 6] = _ny; bt[o + 7] = _nz; }
+  if (!m) return;
+  A.touch = 1;
+  if (B) { B.touch = 1;
+    if (A.asleep && !B.asleep && B.spd > 0.25) A.wake = 1;
+    if (B.asleep && !A.asleep && A.spd > 0.25) B.wake = 1; }
+  if (A.w === 0 && (!B || B.w === 0)) return;
+  const sc = 1 / m, ax = A.pos[0], ay = A.pos[1], az = A.pos[2], bx = B ? B.pos[0] : 0, by = B ? B.pos[1] : 0, bz = B ? B.pos[2] : 0, mu = B ? 0.5 * (A.mu + B.mu) : A.mu;
+  let tv = 0, tj = 0, tn = 0, ts = 0, to = 0;      // for the sound: hardest closing speed, impulse, load, load × slip
+  for (let q = 0; q < m; q++) { const o = q * 8, sd = bt[o + 3], rs = bt[o + 4], nx = bt[o + 5], ny = bt[o + 6], nz = bt[o + 7];
+    const rax = bt[o] - nx * rs, ray = bt[o + 1] - ny * rs, raz = bt[o + 2] - nz * rs;
+    let rbx = 0, rby = 0, rbz = 0, wB = 0;
+    if (B) { rbx = ax + bt[o] - nx * sd - bx; rby = ay + bt[o + 1] - ny * sd - by; rbz = az + bt[o + 2] - nz * sd - bz; wB = gw(B, rbx, rby, rbz, nx, ny, nz); }
+    const ws = gw(A, rax, ray, raz, nx, ny, nz) + wB;
+    let vn = 0;
+    if (nCon < CAP) { const c = nCon * 10, va = A.vel, oa = A.omg;
+      vn = (va[0] + oa[1] * raz - oa[2] * ray) * nx + (va[1] + oa[2] * rax - oa[0] * raz) * ny + (va[2] + oa[0] * ray - oa[1] * rax) * nz;
+      if (B) { const vb = B.vel, ob = B.omg; vn -= (vb[0] + ob[1] * rbz - ob[2] * rby) * nx + (vb[1] + ob[2] * rbx - ob[0] * rbz) * ny + (vb[2] + ob[0] * rby - ob[1] * rbx) * nz; }
+      conA[nCon] = A; conB[nCon] = B; conM[nCon] = q === 0 ? Math.min(m, CAP - nCon) : 0; conD[c] = rax; conD[c + 1] = ray; conD[c + 2] = raz; conD[c + 3] = rbx; conD[c + 4] = rby; conD[c + 5] = rbz;
+      conD[c + 6] = nx; conD[c + 7] = ny; conD[c + 8] = nz; conD[c + 9] = vn; nCon++; }
+    const lam = (rs - sd) / ws * sc;
+    if (vn < tv) { tv = vn; to = o; } if (vn < 0) tj -= vn / ws; tn += lam;
+    applyP(A, rax, ray, raz, nx * lam, ny * lam, nz * lam);
+    if (B) applyP(B, rbx, rby, rbz, -nx * lam, -ny * lam, -nz * lam);
+    // friction: undo the tangential slip of the two contact points over this substep, up to the Coulomb limit
+    const da = A.dth; let sx = A.pos[0] - A.pp[0] + da[1] * raz - da[2] * ray, sy = A.pos[1] - A.pp[1] + da[2] * rax - da[0] * raz, sz = A.pos[2] - A.pp[2] + da[0] * ray - da[1] * rax;
+    if (B) { const db = B.dth; sx -= B.pos[0] - B.pp[0] + db[1] * rbz - db[2] * rby; sy -= B.pos[1] - B.pp[1] + db[2] * rbx - db[0] * rbz; sz -= B.pos[2] - B.pp[2] + db[0] * rby - db[1] * rbx; }
+    const sn = sx * nx + sy * ny + sz * nz; sx -= sn * nx; sy -= sn * ny; sz -= sn * nz;
+    const sl = Math.sqrt(sx * sx + sy * sy + sz * sz);
+    if (sl > 1e-10) { sx /= sl; sy /= sl; sz /= sl;
+      const wt = gw(A, rax, ray, raz, sx, sy, sz) + (B ? gw(B, rbx, rby, rbz, sx, sy, sz) : 0);
+      let lt = sl / wt * sc; const lim = mu * lam; if (lt > lim) { ts += lam * sl * (1 - lim / lt); lt = lim; }
+      applyP(A, rax, ray, raz, -sx * lt, -sy * lt, -sz * lt);
+      if (B) applyP(B, rbx, rby, rbz, sx * lt, sy * lt, sz * lt); } }
+  if (SND.tap) SND.contact(A, B, -tv, tj * sc, tn, ts, to);
+}
+const _e = [0, 0, 0, 0], _c = [0, 0, 0, 0];
+function integrateBody(b, h) {
+  const p = b.pos, v = b.vel, o = b.omg;
+  b.pp[0] = p[0]; b.pp[1] = p[1]; b.pp[2] = p[2]; b.dth[0] = b.dth[1] = b.dth[2] = 0; b.touch = 0;
+  if (b.w === 0) return;
+  if (b.held) { const H = b.held;      // carried: servo towards the hand
+    let vx = (H.t[0] - p[0]) * 14, vy = (H.t[1] - p[1]) * 14, vz = (H.t[2] - p[2]) * 14; const sp = Math.hypot(vx, vy, vz);
+    if (sp > 16) { vx *= 16 / sp; vy *= 16 / sp; vz *= 16 / sp; }
+    v[0] += (vx - v[0]) * 0.3; v[1] += (vy - v[1]) * 0.3; v[2] += (vz - v[2]) * 0.3;
+    _c[0] = -b.q[0]; _c[1] = -b.q[1]; _c[2] = -b.q[2]; _c[3] = b.q[3]; qmul(H.q, _c, _e);
+    const s = _e[3] < 0 ? -20 : 20; let wx = _e[0] * s, wy = _e[1] * s, wz = _e[2] * s; const wl = Math.hypot(wx, wy, wz);
+    if (wl > 10) { wx *= 10 / wl; wy *= 10 / wl; wz *= 10 / wl; }
+    o[0] += (wx - o[0]) * 0.3; o[1] += (wy - o[1]) * 0.3; o[2] += (wz - o[2]) * 0.3;
+  } else v[1] -= PHY.g * h;
+  p[0] += v[0] * h; p[1] += v[1] * h; p[2] += v[2] * h;
+  b.dth[0] = o[0] * h; b.dth[1] = o[1] * h; b.dth[2] = o[2] * h; rotQ(b, b.dth[0], b.dth[1], b.dth[2]);
+}
+
+// ── cloth ──
+function clothRidges(x, s, k) {
+  const wx = x + 0.45 * (noise2(x * 0.7 + 3 + k, s * 0.7) - 0.5), ws = s + 0.45 * (noise2(x * 0.7, s * 0.7 + 9 + k) - 0.5);
+  const ridge = (dx, ds, f, ph, p) => Math.pow(0.5 + 0.5 * Math.sin((wx * dx + ws * ds) * f + ph + k), p);
+  const h = 0.26 * ridge(0.8, 0.6, 3.3, 0.5, 3) + 0.18 * ridge(-0.55, 0.83, 4.6, 2.0, 3) + 0.06 * ridge(1, 0.12, 7.1, 4.0, 2);
+  return h * (0.25 + 0.95 * noise2(x * 0.9 + 11 + k, s * 0.9 + 5));
+}
+function makeCloth(o) {
+  const L = o.L || 0.075, nx = Math.round(o.W / L) + 1, ny = Math.round(o.H / L) + 1, n = nx * ny, W = (nx - 1) * L, H = (ny - 1) * L;
+  const c = { nx, ny, n, L, W, H, rcS: 0.4 * L, x: new Float32Array(n * 3), p: new Float32Array(n * 3), v: new Float32Array(n * 3),
+    w: new Float32Array(n).fill(1 / (0.8 * L * L)), w0: 1 / (0.8 * L * L), gr: new Uint8Array(n), grN: new Uint8Array(n), load: new Float32Array(n),
+    pin: new Uint8Array(n), grab: null, asleep: false, sleepT: 0, wake: 0, ver: 1, cand: new Int32Array(4096), nCand: 0, age: 0,
+    snd: null, sSw: 0, sSwX: 0, sSwN: 0, sRub: 0, sRubG: 0, sRubX: 0, sSelf: 0, sSelfX: 0, sLand: 0, sLandX: 0 };      // (for the sound: sliding, rubbing, landing)
+  const cr = o.crumple == null ? 0.7 : o.crumple, sq = 1 - 0.13 * cr, ca = Math.cos(o.yaw || 0), sa = Math.sin(o.yaw || 0), k = (o.seed || 0) * 7.31;
+  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) { const a = (j * nx + i) * 3, lx = (i * L - W / 2) * sq, lz = (j * L - H / 2) * sq;
+    c.x[a] = o.cx + lx * ca + lz * sa; c.x[a + 2] = o.cz - lx * sa + lz * ca; c.x[a + 1] = o.y + 2.6 * cr * clothRidges(i * L, j * L, k); }
+  const A = [], B = [], Rr = [];
+  const dist = (a, b) => Math.hypot(c.x[a * 3] - c.x[b * 3], c.x[a * 3 + 1] - c.x[b * 3 + 1], c.x[a * 3 + 2] - c.x[b * 3 + 2]);
+  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) { const a = j * nx + i;
+    if (i + 1 < nx) { A.push(a); B.push(a + 1); Rr.push(L); } if (j + 1 < ny) { A.push(a); B.push(a + nx); Rr.push(L); } }
+  c.nS = A.length;
+  for (let j = 0; j + 1 < ny; j++) for (let i = 0; i + 1 < nx; i++) { const a = j * nx + i;
+    A.push(a); B.push(a + nx + 1); Rr.push(L * Math.SQRT2); A.push(a + 1); B.push(a + nx); Rr.push(L * Math.SQRT2); }
+  c.nSh = A.length;
+  // pull the crumpled starting shape into one the fabric can really take (no stretch), then remember its creases:
+  // the bending constraints rest at whatever angle the cloth starts with
+  for (let it = 0; it < 60; it++) for (let k = 0; k < A.length; k++) { const a = A[k] * 3, b = B[k] * 3, dx = c.x[b] - c.x[a], dy = c.x[b + 1] - c.x[a + 1], dz = c.x[b + 2] - c.x[a + 2], d = Math.hypot(dx, dy, dz) || 1, s = 0.5 * (d - Rr[k]) / d * (k < c.nS ? 1 : 0.5);
+    c.x[a] += s * dx; c.x[a + 1] += s * dy * 0.3; c.x[a + 2] += s * dz; c.x[b] -= s * dx; c.x[b + 1] -= s * dy * 0.3; c.x[b + 2] -= s * dz; }
+  c.p.set(c.x);
+  for (const sp of [2, 4]) { if (sp === 4) c.nB2 = A.length; for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) { const a = j * nx + i;
+    if (i + sp < nx) { A.push(a); B.push(a + sp); Rr.push(Math.min(sp * L, dist(a, a + sp))); }
+    if (j + sp < ny) { A.push(a); B.push(a + sp * nx); Rr.push(Math.min(sp * L, dist(a, a + sp * nx))); } } }
+  c.cA = Int32Array.from(A); c.cB = Int32Array.from(B); c.rest = Float32Array.from(Rr);
+  PHY.cloths.push(c); return c;
+}
+function clothIntegrate(c, h) {
+  const x = c.x, p = c.p, v = c.v, w = c.w, n = c.n, gh = PHY.g * h, damp = Math.max(0, 1 - (c.age < 1.2 ? 6 : 1.2) * h);
+  for (let i = 0, a = 0; i < n; i++, a += 3) { p[a] = x[a]; p[a + 1] = x[a + 1]; p[a + 2] = x[a + 2];
+    if (w[i] === 0) continue;
+    v[a + 1] -= gh; v[a] *= damp; v[a + 1] *= damp; v[a + 2] *= damp;
+    x[a] += v[a] * h; x[a + 1] += v[a + 1] * h; x[a + 2] += v[a + 2] * h; }
+  const g = c.grab;
+  if (g) for (let k = 0; k < g.ids.length; k++) { const a = g.ids[k] * 3;
+    let dx = g.base[k * 3] + g.d[0] - x[a], dy = g.base[k * 3 + 1] + g.d[1] - x[a + 1], dz = g.base[k * 3 + 2] + g.d[2] - x[a + 2]; const l = Math.hypot(dx, dy, dz), m = 0.025;
+    if (l > m) { dx *= m / l; dy *= m / l; dz *= m / l; } x[a] += dx; x[a + 1] += dy; x[a + 2] += dz; }
+}
+function clothConstraints(c, h) {
+  const x = c.x, w = c.w, cA = c.cA, cB = c.cB, rest = c.rest, ih2 = 1 / (h * h), aSh = 2e-6 * ih2, aB = Math.pow(10, 5.5 - 4.5 * PHY.bend);
+  const run = (k0, k1, al) => { for (let k = k0; k < k1; k++) { const i = cA[k], j = cB[k], wi = w[i], wj = w[j], ws = wi + wj; if (ws === 0) continue;
+    const a = i * 3, b = j * 3, dx = x[b] - x[a], dy = x[b + 1] - x[a + 1], dz = x[b + 2] - x[a + 2], d = Math.sqrt(dx * dx + dy * dy + dz * dz);
+    if (d < 1e-9) continue;
+    const s = (d - rest[k]) / ((ws + al) * d), si = s * wi, sj = s * wj;
+    x[a] += si * dx; x[a + 1] += si * dy; x[a + 2] += si * dz; x[b] -= sj * dx; x[b + 1] -= sj * dy; x[b + 2] -= sj * dz; } };
+  run(c.nSh, cA.length, aB); run(c.nS, c.nSh, aSh); run(0, c.nS, 0);
+}
+function clothBodies(c, ih) {
+  const x = c.x, p = c.p, w = c.w, gr = c.gr, load = c.load, cand = c.cand, B = PHY.bodies, stat = c.asleep, tap = SND.tap, cv = c.v;
+  for (let q = 0; q < c.nCand; q += 2) { const b = B[cand[q]], i = cand[q + 1], a = i * 3;
+    if (stat && b.w === 0) continue;
+    const sd = sdBody(b, x[a], x[a + 1], x[a + 2]); let d = sd - RCB; if (d >= 0) continue; if (d < -0.012) d = -0.012;      // ease out of deep overlaps
+    let nx = _nx, ny = _ny, nz = _nz; b.onCloth = 2; b.touch = 1;
+    if (sd < 0 && b.lathe) {      // inside a thin wall: leave by the side it came in from, not by whichever face is nearer
+      const s0 = sdBody(b, p[a] + b.pos[0] - b.pp[0], p[a + 1] + b.pos[1] - b.pp[1], p[a + 2] + b.pos[2] - b.pp[2]); if (s0 > 0) { nx = _nx; ny = _ny; nz = _nz; } }
+    if (stat) { if (b.spd > 0.15) c.wake = 1; }
+    else if (b.asleep) { if (c.grab) b.wake = 1; else { const ux = x[a] - p[a], uy = x[a + 1] - p[a + 1], uz = x[a + 2] - p[a + 2]; if ((ux * ux + uy * uy + uz * uz) * ih * ih > 2.2) b.wake = 1; } }
+    const rx = x[a] - nx * sd - b.pos[0], ry = x[a + 1] - ny * sd - b.pos[1], rz = x[a + 2] - nz * sd - b.pos[2];
+    const wp = stat ? 0 : w[i]; let my = ny, wpe = wp;
+    if (gr[i] && ny < 0) { my = 0; wpe = wp * (nx * nx + nz * nz); }       // a supported particle cannot be pressed down
+    const ws = wpe + gw(b, rx, ry, rz, nx, ny, nz); if (ws < 1e-12) continue;
+    const lam = -d / ws;
+    if (tap) { const vb = b.vel, ob = b.omg, va = (vb[0] + ob[1] * rz - ob[2] * ry) * nx + (vb[1] + ob[2] * rx - ob[0] * rz) * ny + (vb[2] + ob[0] * ry - ob[1] * rx) * nz; b.cC = c;
+      if (gr[i] && ny < -0.3) { b.cN += lam; if (va > b.cV) { b.cV = va; b.cX = x[a]; b.cZ = x[a + 2]; } }      // borne by cloth lying on the table
+      else { const vr = va - cv[a] * nx - cv[a + 1] * ny - cv[a + 2] * nz; if (vr > 0.7) { c.sLand += 0.5 * (vr - 0.7); c.sLandX += 0.5 * (vr - 0.7) * x[a]; } } }
+    x[a] += wp * lam * nx; x[a + 1] += wp * lam * my; x[a + 2] += wp * lam * nz;
+    applyP(b, rx, ry, rz, -nx * lam, -ny * lam, -nz * lam);
+    if (ny < 0) load[i] -= lam * ny;
+    const db = b.dth; let sx = x[a] - p[a] - (b.pos[0] - b.pp[0] + db[1] * rz - db[2] * ry), sy = x[a + 1] - p[a + 1] - (b.pos[1] - b.pp[1] + db[2] * rx - db[0] * rz), sz = x[a + 2] - p[a + 2] - (b.pos[2] - b.pp[2] + db[0] * ry - db[1] * rx);
+    const sn = sx * nx + sy * ny + sz * nz; sx -= sn * nx; sy -= sn * ny; sz -= sn * nz;
+    const sl = Math.sqrt(sx * sx + sy * sy + sz * sz); if (sl < 1e-10) continue;
+    sx /= sl; sy /= sl; sz /= sl;
+    const wt = wp + gw(b, rx, ry, rz, sx, sy, sz); if (wt < 1e-12) continue;
+    let lt = sl / wt; const lm = MU_CB * lam; if (lt > lm) { if (tap) { const r = sl * (1 - lm / lt); if (r > RUB0) { c.sRub += r * b.rub; c.sRubG += r * b.rub * b.go; c.sRubX += r * b.rub * x[a]; } } lt = lm; }
+    x[a] -= sx * lt * wp; x[a + 1] -= sy * lt * wp; x[a + 2] -= sz * lt * wp;
+    applyP(b, rx, ry, rz, sx * lt, sy * lt, sz * lt); }
+}
+function clothWorld(c) {
+  const x = c.x, p = c.p, w = c.w, load = c.load, grN = c.grN, zf = TABLE_Z - 0.06, zb = WALL_Z + 0.06, tap = SND.tap, cv = c.v;
+  for (let i = 0, a = 0; i < c.n; i++, a += 3) { const y = x[a + 1], z = x[a + 2]; let d, nx = 0, ny = 1, nz = 0;
+    if (y > 0.4 && z > WALL_Z + 0.4) continue;
+    if (y > -0.05 && z < zf && z > zb && x[a] > -5.9 && x[a] < 5.9) d = y - RCT;       // plainly on the table top
+    else { d = sdWorld(x[a], y, z) - RCT; nx = _nx; ny = _ny; nz = _nz; }
+    if (d >= 0.004) continue; grN[i] = 1; if (d >= 0 || w[i] === 0) continue;
+    if (tap) { const vn = -(cv[a] * nx + cv[a + 1] * ny + cv[a + 2] * nz); if (vn > 0.7) { c.sLand += vn - 0.7; c.sLandX += (vn - 0.7) * x[a]; } }
+    x[a] -= nx * d; x[a + 1] -= ny * d; x[a + 2] -= nz * d;
+    let sx = x[a] - p[a], sy = x[a + 1] - p[a + 1], sz = x[a + 2] - p[a + 2]; const sn = sx * nx + sy * ny + sz * nz;
+    sx -= sn * nx; sy -= sn * ny; sz -= sn * nz; const sl = Math.sqrt(sx * sx + sy * sy + sz * sz), lim = MU_CT * (-d + load[i] * w[i]);
+    const f = sl <= lim ? 1 : lim / sl; if (tap && f < 1) { const r = sl * (1 - f); if (r > RUB0) { c.sSw += r; c.sSwX += r * x[a]; c.sSwN++; } } x[a] -= sx * f; x[a + 1] -= sy * f; x[a + 2] -= sz * f; }
+  for (let i = 0, a = 0; i < c.n; i++, a += 3) {         // …and it rounds the table's front edge instead of cutting the corner
+    const ey = x[a + 1] + 0.02, ez = x[a + 2] - TABLE_Z + 0.02; if (ey > 0.075 || ey < -0.075 || ez > 0.075 || ez < -0.075 || w[i] === 0) continue;
+    const r = Math.sqrt(ey * ey + ez * ez); if (r >= 0.075) continue;
+    if (r < 1e-5) { x[a + 1] += 0.053; x[a + 2] += 0.053; } else { const s = (0.075 - r) / r; x[a + 1] += ey * s; x[a + 2] += ez * s; } }
+}
+// self collision (and cloth against cloth): candidate pairs from a spatial hash once a frame
+let selfPairs = new Int32Array(8192), nSelf = 0, hStart = new Int32Array(1), hEnt = new Int32Array(1);
+function buildSelfPairs() {
+  nSelf = 0; const C = PHY.cloths; let tot = 0, any = false, rc = 0;
+  for (const c of C) { tot += c.n; if (!c.asleep) any = true; rc = Math.max(rc, c.rcS); }
+  if (!any) return;
+  const cs = 2 * rc + 0.05, ts = tot * 2 + 1, inv = 1 / cs, r2 = cs * cs;
+  if (hStart.length < ts + 1) { hStart = new Int32Array(ts + 1); hEnt = new Int32Array(tot); }
+  hStart.fill(0, 0, ts + 1);
+  const hash = (i, j, k) => (Math.abs((i * 92837111) ^ (j * 689287499) ^ (k * 283923481))) % ts;
+  for (const c of C) for (let i = 0, a = 0; i < c.n; i++, a += 3) hStart[hash(Math.floor(c.x[a] * inv), Math.floor(c.x[a + 1] * inv), Math.floor(c.x[a + 2] * inv))]++;
+  let s = 0; for (let i = 0; i < ts; i++) { s += hStart[i]; hStart[i] = s; } hStart[ts] = s;
+  for (let ci = 0; ci < C.length; ci++) { const c = C[ci]; for (let i = 0, a = 0; i < c.n; i++, a += 3) hEnt[--hStart[hash(Math.floor(c.x[a] * inv), Math.floor(c.x[a + 1] * inv), Math.floor(c.x[a + 2] * inv))]] = (ci << 20) | i; }
+  for (let ci = 0; ci < C.length; ci++) { const c = C[ci], x = c.x;
+    for (let i = 0, a = 0; i < c.n; i++, a += 3) { const gi = (ci << 20) | i, ix = Math.floor(x[a] * inv), iy = Math.floor(x[a + 1] * inv), iz = Math.floor(x[a + 2] * inv), ii = i % c.nx, ij = (i / c.nx) | 0;
+      for (let ox = -1; ox <= 1; ox++) for (let oy = -1; oy <= 1; oy++) for (let oz = -1; oz <= 1; oz++) { const hh = hash(ix + ox, iy + oy, iz + oz);
+        for (let e = hStart[hh]; e < hStart[hh + 1]; e++) { const gj = hEnt[e]; if (gj <= gi) continue;
+          const cj = gj >> 20, j = gj & 1048575, d = C[cj], b = j * 3;
+          if (cj === ci && Math.abs(j % c.nx - ii) <= 2 && Math.abs(((j / c.nx) | 0) - ij) <= 2) continue;
+          if (c.asleep && d.asleep) continue;
+          const dx = x[a] - d.x[b], dy = x[a + 1] - d.x[b + 1], dz = x[a + 2] - d.x[b + 2]; if (dx * dx + dy * dy + dz * dz > r2) continue;
+          if (nSelf + 2 > selfPairs.length) { if (nSelf > 400000) return; const t = new Int32Array(selfPairs.length * 2); t.set(selfPairs); selfPairs = t; }
+          selfPairs[nSelf++] = gi; selfPairs[nSelf++] = gj; } } } }
+}
+function clothSelf() {
+  const C = PHY.cloths;
+  for (let q = 0; q < nSelf; q += 2) { const gi = selfPairs[q], gj = selfPairs[q + 1], c = C[gi >> 20], d = C[gj >> 20], i = gi & 1048575, j = gj & 1048575, a = i * 3, b = j * 3;
+    const X = c.x, Y = d.x; let dx = X[a] - Y[b], dy = X[a + 1] - Y[b + 1], dz = X[a + 2] - Y[b + 2]; const min = c.rcS + d.rcS, l2 = dx * dx + dy * dy + dz * dz;
+    if (l2 >= min * min || l2 < 1e-12) continue;
+    const l = Math.sqrt(l2); dx /= l; dy /= l; dz /= l;
+    let wi = c.asleep ? 0 : c.w[i], wj = d.asleep ? 0 : d.w[j];
+    if (dy > 0.6 && d.gr[j]) { wj = 0; c.grN[i] = 2; } else if (dy < -0.6 && c.gr[i]) { wi = 0; d.grN[j] = 2; }
+    const ws = wi + wj; if (ws === 0) continue; const pen = min - l, si = pen * wi / ws, sj = pen * wj / ws;
+    X[a] += dx * si; X[a + 1] += dy * si; X[a + 2] += dz * si; Y[b] -= dx * sj; Y[b + 1] -= dy * sj; Y[b + 2] -= dz * sj;
+    let sx = X[a] - c.p[a] - (Y[b] - d.p[b]), sy = X[a + 1] - c.p[a + 1] - (Y[b + 1] - d.p[b + 1]), sz = X[a + 2] - c.p[a + 2] - (Y[b + 2] - d.p[b + 2]);
+    const sn = sx * dx + sy * dy + sz * dz; sx -= sn * dx; sy -= sn * dy; sz -= sn * dz; const sl = Math.sqrt(sx * sx + sy * sy + sz * sz); if (sl < 1e-10) continue;
+    const f = Math.min(1, MU_CC * pen / sl), fi = f * wi / ws, fj = f * wj / ws;
+    if (f < 1 && SND.tap) { const r = sl * (1 - f); if (r > RUB0) { c.sSelf += r; c.sSelfX += r * X[a]; } }
+    X[a] -= sx * fi; X[a + 1] -= sy * fi; X[a + 2] -= sz * fi; Y[b] += sx * fj; Y[b + 1] += sy * fj; Y[b + 2] += sz * fj; }
+}
+
+// ── stepping ──
+function broadphase(dt) {
+  const B = PHY.bodies, P = PHY.pairs; P.length = 0;
+  for (const b of B) { b.spd = Math.hypot(b.vel[0], b.vel[1], b.vel[2]) + 0.5 * b.boundR * Math.hypot(b.omg[0], b.omg[1], b.omg[2]); if (b.held) b.spd += 1; if (b.onCloth) b.onCloth--; }
+  const near = (A, O, m) => { const out = [], S = A.sph, R = A.R, lim = O.boundR + m;
+    for (let k = 0; k < S.length; k += 4) { const x = A.pos[0] + R[0] * S[k] + R[1] * S[k + 1] + R[2] * S[k + 2] - O.pos[0], y = A.pos[1] + R[3] * S[k] + R[4] * S[k + 1] + R[5] * S[k + 2] - O.pos[1], z = A.pos[2] + R[6] * S[k] + R[7] * S[k + 1] + R[8] * S[k + 2] - O.pos[2], l = lim + S[k + 3];
+      if (x * x + y * y + z * z < l * l) out.push(k); } return out; };
+  for (let i = 0; i < B.length; i++) for (let j = i + 1; j < B.length; j++) { const X = B[i], Y = B[j];
+    if (X.w === 0 && Y.w === 0) continue;
+    const m = 0.08 + (X.spd + Y.spd) * dt * 1.5, dx = X.pos[0] - Y.pos[0], dy = X.pos[1] - Y.pos[1], dz = X.pos[2] - Y.pos[2], l = X.boundR + Y.boundR + m;
+    if (dx * dx + dy * dy + dz * dz > l * l) continue;
+    P.push({ A: X, B: Y, la: (!X.lathe || Y.lathe) ? near(X, Y, m) : [], lb: X.lathe ? near(Y, X, m) : [] }); }
+  for (const c of PHY.cloths) { c.nCand = 0; let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9, z0 = 1e9, z1 = -1e9; const x = c.x;
+    for (let a = 0; a < c.n * 3; a += 3) { if (x[a] < x0) x0 = x[a]; if (x[a] > x1) x1 = x[a]; if (x[a + 1] < y0) y0 = x[a + 1]; if (x[a + 1] > y1) y1 = x[a + 1]; if (x[a + 2] < z0) z0 = x[a + 2]; if (x[a + 2] > z1) z1 = x[a + 2]; }
+    c.bb = [x0, y0, z0, x1, y1, z1];
+    for (let bi = 0; bi < B.length; bi++) { const b = B[bi], m = 0.1 + b.spd * dt * 1.5 + (c.asleep ? 0 : 0.08), r = b.boundR + m, px = b.pos[0], py = b.pos[1], pz = b.pos[2];
+      if (px + r < x0 || px - r > x1 || py + r < y0 || py - r > y1 || pz + r < z0 || pz - r > z1) continue;
+      if (c.asleep && b.w === 0) continue;
+      let hit = false;
+      for (let i = 0, a = 0; i < c.n; i++, a += 3) { const dx = x[a] - px, dy = x[a + 1] - py, dz = x[a + 2] - pz; if (dx * dx + dy * dy + dz * dz > r * r) continue;
+        if (sdBody(b, x[a], x[a + 1], x[a + 2]) > m + RCB) continue;
+        if (c.nCand + 2 > c.cand.length) { const t = new Int32Array(c.cand.length * 2); t.set(c.cand); c.cand = t; }
+        c.cand[c.nCand++] = bi; c.cand[c.nCand++] = i; hit = true; }
+      if (hit && c.asleep && b.spd > 0.15) { c.asleep = false; c.sleepT = 0; } } }       // wake the cloth before anything lands on it
+  buildSelfPairs();
+}
+function physStep(dt) {
+  const B = PHY.bodies, C = PHY.cloths, h = dt / PHY.sub, ih = 1 / h;
+  broadphase(dt);
+  for (let s = 0; s < PHY.sub; s++) {
+    nCon = 0;
+    for (const b of B) integrateBody(b, h);
+    for (const c of C) { if (c.asleep) continue; clothIntegrate(c, h); clothConstraints(c, h); c.load.fill(0); c.grN.fill(0); }
+    for (const pr of PHY.pairs) { const la = pr.la, lb = pr.lb; if (la.length) contactBatch(pr.A, pr.B, la); if (lb.length) contactBatch(pr.B, pr.A, lb); }
+    for (const b of B) { if (b.w === 0 || (b.pos[1] - b.boundR > 0.05 && b.pos[2] - b.boundR > WALL_Z + 0.05)) continue; contactBatch(b, null, null); }
+    for (const c of C) clothBodies(c, ih);
+    clothSelf();
+    for (const c of C) { if (c.asleep) continue; clothWorld(c); const t = c.gr; c.gr = c.grN; c.grN = t;
+      const x = c.x, p = c.p, v = c.v;
+      for (let a = 0; a < c.n * 3; a += 3) { let ux = (x[a] - p[a]) * ih, uy = (x[a + 1] - p[a + 1]) * ih, uz = (x[a + 2] - p[a + 2]) * ih; const q = ux * ux + uy * uy + uz * uz;
+        if (q < 0.09) { const k = 0.55 + 1.5 * Math.sqrt(q); ux *= k; uy *= k; uz *= k; }          // linen does not quiver: slow motion dies out
+        else if (q > 900) { const k = 30 / Math.sqrt(q); ux *= k; uy *= k; uz *= k; }
+        v[a] = ux; v[a + 1] = uy; v[a + 2] = uz; } }
+    for (const b of B) { if (b.w === 0) continue; const p = b.pos, q = b.pp;
+      b.vel[0] = (p[0] - q[0]) * ih; b.vel[1] = (p[1] - q[1]) * ih; b.vel[2] = (p[2] - q[2]) * ih; b.omg[0] = b.dth[0] * ih; b.omg[1] = b.dth[1] * ih; b.omg[2] = b.dth[2] * ih;
+      const sv = Math.hypot(b.vel[0], b.vel[1], b.vel[2]), so = Math.hypot(b.omg[0], b.omg[1], b.omg[2]);
+      if (sv > 22) { const k = 22 / sv; b.vel[0] *= k; b.vel[1] *= k; b.vel[2] *= k; } if (so > 30) { const k = 30 / so; b.omg[0] *= k; b.omg[1] *= k; b.omg[2] *= k; } }
+    for (let i0 = 0; i0 < nCon;) { const m = conM[i0], A = conA[i0], O = conB[i0];       // no popping out of overlaps; a little bounce on hard hits
+      for (let pass = 0; pass < 2; pass++) for (let q = 0; q < m; q++) { const o = (i0 + q) * 10, rax = conD[o], ray = conD[o + 1], raz = conD[o + 2], rbx = conD[o + 3], rby = conD[o + 4], rbz = conD[o + 5], nx = conD[o + 6], ny = conD[o + 7], nz = conD[o + 8], pre = conD[o + 9];
+        if (pass) { const j = btJ[q] / m; applyV(A, rax, ray, raz, nx * j, ny * j, nz * j); if (O) applyV(O, rbx, rby, rbz, -nx * j, -ny * j, -nz * j); continue; }
+        const va = A.vel, oa = A.omg; let vn = (va[0] + oa[1] * raz - oa[2] * ray) * nx + (va[1] + oa[2] * rax - oa[0] * raz) * ny + (va[2] + oa[0] * ray - oa[1] * rax) * nz, ws = gw(A, rax, ray, raz, nx, ny, nz);
+        if (O) { const vb = O.vel, ob = O.omg; vn -= (vb[0] + ob[1] * rbz - ob[2] * rby) * nx + (vb[1] + ob[2] * rbx - ob[0] * rbz) * ny + (vb[2] + ob[0] * rby - ob[1] * rbx) * nz; ws += gw(O, rbx, rby, rbz, nx, ny, nz); }
+        btJ[q] = ws > 0 ? ((pre < -2.5 ? -0.18 * pre : 0) - vn) / ws : 0; }
+      i0 += Math.max(m, 1); }
+    for (const b of B) { if (b.w === 0) continue; const kl = 1 - 0.15 * h, ka = 1 / (1 + (b.held ? 6 : b.touch ? b.roll * (b.onCloth ? 2.5 : 1) : 0.3) * h);
+      b.vel[0] *= kl; b.vel[1] *= kl; b.vel[2] *= kl; b.omg[0] *= ka; b.omg[1] *= ka; b.omg[2] *= ka;
+      if (b.touch && !b.held) { const q = b.vel[0] * b.vel[0] + b.vel[1] * b.vel[1] + b.vel[2] * b.vel[2] + 0.25 * b.boundR * b.boundR * (b.omg[0] * b.omg[0] + b.omg[1] * b.omg[1] + b.omg[2] * b.omg[2]);
+        if (q < 0.03) { const k = 0.92; b.vel[0] *= k; b.vel[1] *= k; b.vel[2] *= k; b.omg[0] *= k; b.omg[1] *= k; b.omg[2] *= k; } } }      // things at rest stay at rest
+    if (SND.tap) SND.substep();
+  }
+  // sleeping, waking, crease memory, things that fell off the table
+  for (const b of B) {
+    if (b.pos[1] < -7 || !(b.pos[0] === b.pos[0])) b.dead = true;
+    if (b.wake) { b.wake = 0; if (b.asleep) wakeBody(b); }
+    if (b.w === 0) continue;
+    const quiet = !b.held && Math.hypot(b.vel[0], b.vel[1], b.vel[2]) < 0.09 && Math.hypot(b.omg[0], b.omg[1], b.omg[2]) < 0.45;
+    b.sleepT = quiet ? b.sleepT + dt : 0;
+    if (b.sleepT > 0.4) { b.asleep = true; b.vel.fill(0); b.omg.fill(0); setW(b); }
+  }
+  for (const c of C) {
+    if (c.wake) { c.wake = 0; c.asleep = false; c.sleepT = 0; }
+    if (c.asleep) continue;
+    c.age += dt; c.ver++;
+    let sum = 0, fast = 0; const v = c.v; for (let a = 0; a < c.n * 3; a += 3) { const s = v[a] * v[a] + v[a + 1] * v[a + 1] + v[a + 2] * v[a + 2]; sum += s; if (s > 0.16) fast++; }
+    c.sleepT = (!c.grab && sum / c.n < 0.0015 && fast < 0.004 * c.n) ? c.sleepT + dt : 0;
+    if (c.sleepT > 0.7 && !PHY.noSleep) { c.asleep = true; v.fill(0); }
+    if (c.bb[4] < -9) c.dead = true;
+    // crease memory: where the cloth is bent past a small yield it gives, and that becomes its new rest shape - so a stiff
+    // napkin keeps its folds, yet droops over the table edge and takes whatever shape it is tugged into
+    const k = Math.min(1, PHY.memory * PHY.mk * dt), cA = c.cA, cB = c.cB, rest = c.rest, nB2 = c.nB2;
+    if (k > 0 && c.age > 0.25) { const x = c.x, L = c.L, yl = PHY.yl * L; for (let q = c.nSh; q < cA.length; q++) { const a = cA[q] * 3, b = cB[q] * 3, d = Math.hypot(x[a] - x[b], x[a + 1] - x[b + 1], x[a + 2] - x[b + 2]), e = d - rest[q], mx = (q < nB2 ? 2 : 4) * L;
+      if (e > yl) rest[q] = Math.min(mx, rest[q] + (e - yl) * k); else if (e < -yl) rest[q] = Math.max(0.55 * mx, rest[q] + (e + yl) * k); } }
+  }
+  PHY.frame++;
+}
+function clothGrab(c, i0, rad) {            // make a small patch of cloth follow the hand
+  const ids = [], i = i0 % c.nx, j = (i0 / c.nx) | 0;
+  for (let b = Math.max(0, j - rad); b <= Math.min(c.ny - 1, j + rad); b++) for (let a = Math.max(0, i - rad); a <= Math.min(c.nx - 1, i + rad); a++) ids.push(b * c.nx + a);
+  const base = new Float32Array(ids.length * 3); ids.forEach((id, k) => { base.set(c.x.subarray(id * 3, id * 3 + 3), k * 3); c.w[id] = 0; c.pin[id] = 0; });
+  c.grab = { ids, base, d: [0, 0, 0] }; c.asleep = false; c.sleepT = 0;
+}
+function clothRelease(c, pin) { if (!c.grab) return; for (const id of c.grab.ids) { c.pin[id] = pin ? 1 : 0; c.w[id] = pin ? 0 : c.w0; } c.grab = null; c.asleep = false; c.sleepT = 0; }
+
+// ───────────────────────────── the prop cupboard ─────────────────────────────
+const gauss = (x, w) => Math.exp(-(x / w) * (x / w));
+const WHITE = [[0.88, 0.88, 0.84], [0.78, 0.83, 0.88], [0.92, 0.86, 0.74]];
+const C_CLOTH = [[0.87, 0.87, 0.83], [0.76, 0.82, 0.88], [0.9, 0.84, 0.72]];
+const C_TABLE = [[0.52, 0.31, 0.14], [0.64, 0.42, 0.18], [0.36, 0.23, 0.16]];
+function ring(out, n, R, y, r, ph) { for (let k = 0; k < n; k++) out.push(R * Math.cos(TAU * (k + (ph || 0)) / n), y, R * Math.sin(TAU * (k + (ph || 0)) / n), r); }
+function finish(def) {                       // derived quantities shared by every prop
+  def.sph = Float32Array.from(def.sph); def.sdfSph = def.sdfSph ? Float32Array.from(def.sdfSph) : def.sph;
+  let br = 0; for (let k = 0; k < def.sph.length; k += 4) br = Math.max(br, Math.hypot(def.sph[k], def.sph[k + 1], def.sph[k + 2]) + def.sph[k + 3]);
+  if (def.lathe) for (const p of def.lathe.poly) br = Math.max(br, Math.hypot(p[0], p[1]));
+  def.boundR = br + 0.01; def.inR = def.inR || br * 0.62; def.mu = def.mu || 0.5; def.roll = def.roll || 1.5; def.proxies = def.proxies || [];
+  return def;
+}
+// Fruit: a lumpy radial shape for the eye, a handful of spheres for the physics.
+function fruit(kind, rnd, col) {
+  const F = {
+    apple:  { r: 0.25, sy: 0.88, lump: 0.03, R: th => 1 - 0.2 * gauss(th, 0.5) - 0.14 * gauss(Math.PI - th, 0.55), mass: 1, roll: 1.4,
+              sph: (r, o) => ring(o, 6, 0.28 * r, 0, 0.72 * r), h0: 0.72 },
+    orange: { r: 0.235, sy: 0.96, lump: 0.012, R: th => 1 - 0.03 * gauss(th, 0.4) - 0.03 * gauss(Math.PI - th, 0.4), mass: 1, roll: 3,
+              sph: (r, o) => o.push(0, 0, 0, 0.97 * r), h0: 0.97 },
+    peach:  { r: 0.23, sy: 0.95, lump: 0.02, R: (th, ph) => 1 - 0.07 * gauss(th, 0.5) - 0.04 * gauss(Math.PI - th, 0.5) - 0.035 * gauss(Math.abs(ph - Math.PI), 0.16) * Math.sin(th), mass: 0.9, roll: 3,
+              sph: (r, o) => o.push(0, 0, 0, 0.95 * r), h0: 0.95 },
+    lemon:  { r: 0.19, sy: 1.32, lump: 0.02, R: th => 1 + 0.16 * gauss(th, 0.28) + 0.1 * gauss(Math.PI - th, 0.28), mass: 0.7, roll: 2.5, lie: 1,
+              sph: (r, o) => o.push(0, 0, 0, 0.98 * r, 0, 0.6 * r, 0, 0.76 * r, 0, -0.6 * r, 0, 0.76 * r, 0, 1.2 * r, 0, 0.36 * r, 0, -1.14 * r, 0, 0.33 * r), h0: 0.98 },
+    pear:   { r: 0.27, sy: 1, lump: 0.03, R: th => 1 + 0.75 * gauss(th, 0.62) - 0.05 * gauss(Math.PI - th, 0.5), mass: 1.3, roll: 1.6, lie: 0.4,
+              sph: (r, o) => { o.push(0, 0, 0, r, 0, 0.55 * r, 0, 0.74 * r, 0, 1.2 * r, 0, 0.48 * r); ring(o, 5, 0.4 * r, -0.66 * r, 0.3 * r); }, h0: 0.96 },
+    onion:  { r: 0.2, sy: 0.85, lump: 0.02, R: th => 1 + 0.45 * gauss(th, 0.22) - 0.05 * gauss(Math.PI - th, 0.4), mass: 0.6, roll: 1.6,
+              sph: (r, o) => { ring(o, 5, 0.2 * r, 0, 0.78 * r); o.push(0, 0.98 * r, 0, 0.18 * r); }, h0: 0.78 },
+    egg:    { r: 0.135, sy: 1.25, lump: 0, R: th => 1 + 0.12 * gauss(th, 0.7), mass: 0.25, roll: 3, lie: 1,
+              sph: (r, o) => o.push(0, -0.12 * r, 0, 0.98 * r, 0, 0.45 * r, 0, 0.8 * r, 0, 0.86 * r, 0, 0.52 * r), h0: 0.98 },
+    melon:  { r: 0.46, sy: 0.94, lump: 0.012, R: (th, ph) => 1 - 0.035 * (0.5 + 0.5 * Math.cos(9 * ph)) * Math.sin(th), mass: 5, roll: 3.5,
+              sph: (r, o) => o.push(0, 0, 0, 0.955 * r), h0: 0.955 },
+    bread:  { r: 0.15, sy: 1.7, lump: 0.035, R: () => 1, mass: 0.4, roll: 3, lie: 1,
+              sph: (r, o) => o.push(0, 0, 0, 0.98 * r, 0, 0.7 * r, 0, 0.88 * r, 0, -0.7 * r, 0, 0.88 * r, 0, 1.32 * r, 0, 0.5 * r, 0, -1.32 * r, 0, 0.5 * r), h0: 0.98 },
+  }[kind];
+  const r = F.r * (0.93 + 0.14 * rnd()), k = [rnd() * 6, rnd() * 6, rnd() * 6], sph = []; F.sph(r, sph);
+  const f = (u, v, o) => { const ph = TAU * u, th = Math.PI * v, s = Math.sin(th), dx = s * Math.cos(ph), dy = Math.cos(th), dz = s * Math.sin(ph);
+    const rr = r * F.R(th, ph) * (1 + F.lump * (Math.sin(3 * dx + k[0]) * Math.sin(2.5 * dz + k[1]) + 0.6 * Math.sin(4 * dy + k[2])));
+    o[0] = rr * dx; o[1] = rr * dy * F.sy; o[2] = rr * dz; };
+  const s3 = Math.pow(r / F.r, 3);
+  return finish({ mass: F.mass * s3, inR: r * (F.sy > 1.2 ? 1.25 : 1), roll: F.roll, sph, h0: F.h0 * r, lie: F.lie || 0,
+    proxies: [[0, kind === 'pear' ? 0.2 * r : 0, 0, r * (F.sy > 1.2 ? 1.1 : 0.96)]],
+    parts: [{ f, nu: 72, nv: 48, wrapU: true, tex: kind === 'melon' ? 512 : 384, len: r * 0.95, wid: r * 0.4, col, axis: norm([rnd() - 0.5, rnd() * 0.6 - 0.1, rnd() - 0.2]), noiseF: 2.5 / r, spec: kind === 'bread' ? 0.02 : 0.15 }] });
+}
+// Anything turned on a wheel. pts = profile [[r, y]…] with the base at y = 0, from the axis (the inside floor of an
+// open vessel, or the top of a closed one), over the rim, down the outside and back to the axis.
+function vessel(o) {
+  const pts = o.pts.map(p => [p[0], p[1] - o.yc]), poly = [], m = (pts.length - 1) * 5;
+  for (let i = 0; i <= m; i++) { const q = crom(pts, i / m); poly.push([Math.max(q[0], 0), q[1]]); }
+  poly[0][0] = 0; poly[m][0] = 0;
+  const lathe = buildLathe(poly), sph = [], extra = [], parts = [];
+  latheShell(poly, sph);
+  parts.push(Object.assign({ nu: 96, nv: 128, wrapU: true, tex: 512, len: 0.3, wid: 0.1, noiseF: 2.4, spec: 0.3, col: o.col, refUp: 0.985,
+    f(u, v, out) { const q = crom(pts, v), r = Math.max(q[0], 0), ph = TAU * u; out[0] = r * Math.cos(ph); out[1] = q[1]; out[2] = r * Math.sin(ph); } },
+    o.part || {}, o.band != null ? { bandY: o.band - o.yc, c3: o.c3 } : {}));
+  if (o.handle) { const H = o.handle, path = H.path.map(p => [p[0], p[1] - o.yc]), rad = H.rad || 0.04;
+    for (let i = 0; i <= 6; i++) { const c = crom(path, i / 6); extra.push(c[0], c[1], 0, rad * 1.1); }
+    parts.push({ nu: 12, nv: 40, wrapU: true, tex: 256, len: 0.2, wid: 0.06, noiseF: 4, spec: H.spec || 0.2, col: H.col || o.col, refTube: path,
+      f(u, v, out) { const c = crom(path, v), c1 = crom(path, Math.max(v - 2e-3, 0)), c2 = crom(path, Math.min(v + 2e-3, 1));
+        let tx = c2[0] - c1[0], ty = c2[1] - c1[1]; const l = Math.hypot(tx, ty) || 1, a = TAU * u; tx /= l; ty /= l;
+        out[0] = c[0] - ty * rad * Math.cos(a); out[1] = c[1] + tx * rad * Math.cos(a); out[2] = rad * 1.35 * Math.sin(a); } }); }
+  for (const e of extra) sph.push(e);
+  return finish({ mass: o.mass, inR: o.inR, roll: 2, mu: o.mu, sph, sdfSph: extra, lathe, parts, h0: o.yc, proxies: (o.prox || []).map(p => [0, p[0] - o.yc, 0, p[1]]) });
+}
+function knife(rnd) {
+  const sph = [], x0 = -0.2, Lb = 0.82, Lh = 0.42, ivory = rnd() < 0.4;
+  for (let i = 0; i < 5; i++) sph.push(x0 - 0.045 - i * (Lh - 0.09) / 4, 0, 0, 0.04);
+  for (let i = 0; i < 14; i++) { const t = i / 13, w = 0.028 * Math.sqrt(1 - Math.pow(t, 4) * 0.8); sph.push(x0 + 0.03 + t * (Lb - 0.07), 0, w, 0.03, x0 + 0.03 + t * (Lb - 0.07), 0, -w, 0.03); }
+  const blade = (u, v, o) => { const a = TAU * u, s = Math.min(v, 0.999), tp = Math.sqrt(Math.max(1 - Math.pow(s, 5), 0)), e = Math.sin(Math.min(s * 12, Math.PI / 2));
+    o[0] = x0 + s * Lb; o[1] = 0.013 * Math.sin(a) * tp * e; o[2] = (0.055 * Math.cos(a) - 0.012 * s) * tp * e; };
+  const handle = (u, v, o) => { const a = TAU * u, e = Math.pow(Math.max(1 - Math.pow(Math.abs(2 * v - 1), 6), 0), 0.5);
+    o[0] = x0 - v * Lh; o[1] = 0.034 * Math.sin(a) * e; o[2] = 0.05 * Math.cos(a) * e; };
+  return finish({ mass: 0.3, inR: 0.35, roll: 6, mu: 0.45, sph, h0: 0.04, lie: 0,
+    parts: [{ f: blade, nu: 16, nv: 40, wrapU: true, tex: 256, len: 0.3, wid: 0.06, noiseF: 5, spec: 0.8, col: [[0.3, 0.33, 0.38], [0.5, 0.54, 0.58], [0.16, 0.18, 0.24]] },
+            { f: handle, nu: 16, nv: 24, wrapU: true, tex: 256, len: 0.2, wid: 0.06, noiseF: 5, spec: 0.2, col: ivory ? [[0.86, 0.8, 0.62], [0.93, 0.88, 0.7], [0.7, 0.6, 0.4]] : [[0.1, 0.09, 0.09], [0.2, 0.15, 0.12], [0.06, 0.07, 0.12]] }] });
+}
+const RED = [[0.74, 0.13, 0.09], [0.90, 0.60, 0.16], [0.48, 0.54, 0.18]], YEL = [[0.91, 0.71, 0.20], [0.82, 0.32, 0.11], [0.56, 0.62, 0.20]],
+      GRN = [[0.50, 0.59, 0.19], [0.84, 0.73, 0.24], [0.72, 0.26, 0.12]], ORA = [[0.93, 0.47, 0.08], [0.96, 0.66, 0.14], [0.80, 0.28, 0.08]],
+      LEM = [[0.94, 0.81, 0.24], [0.86, 0.72, 0.18], [0.62, 0.66, 0.24]], PEA = [[0.62, 0.63, 0.20], [0.86, 0.70, 0.24], [0.70, 0.40, 0.14]];
+const F = (kind, col) => rnd => fruit(kind, rnd, col);
+const CATALOG = {
+  redApple:  { name: 'Red apple', group: 'Fruit', sw: RED, make: F('apple', RED) },
+  yelApple:  { name: 'Yellow apple', group: 'Fruit', sw: YEL, make: F('apple', YEL) },
+  grnApple:  { name: 'Green apple', group: 'Fruit', sw: GRN, make: F('apple', GRN) },
+  orange:    { name: 'Orange', group: 'Fruit', sw: ORA, make: F('orange', ORA) },
+  peach:     { name: 'Peach', group: 'Fruit', sw: [[0.9, 0.5, 0.26], [0.95, 0.74, 0.34], [0.72, 0.2, 0.16]], make: F('peach', [[0.9, 0.5, 0.26], [0.95, 0.74, 0.34], [0.72, 0.2, 0.16]]) },
+  pear:      { name: 'Pear', group: 'Fruit', sw: PEA, make: F('pear', PEA) },
+  grnPear:   { name: 'Green pear', group: 'Fruit', sw: [[0.42, 0.56, 0.2], [0.72, 0.7, 0.26], [0.56, 0.36, 0.14]], make: F('pear', [[0.42, 0.56, 0.2], [0.72, 0.7, 0.26], [0.56, 0.36, 0.14]]) },
+  lemon:     { name: 'Lemon', group: 'Fruit', sw: LEM, make: F('lemon', LEM) },
+  melon:     { name: 'Melon', group: 'Fruit', sw: [[0.4, 0.55, 0.3], [0.6, 0.68, 0.36], [0.28, 0.4, 0.26]], make: F('melon', [[0.4, 0.55, 0.3], [0.6, 0.68, 0.36], [0.28, 0.4, 0.26]]) },
+  onion:     { name: 'Onion', group: 'Larder', sw: [[0.62, 0.26, 0.14], [0.78, 0.48, 0.22], [0.4, 0.16, 0.12]], make: F('onion', [[0.62, 0.26, 0.14], [0.78, 0.48, 0.22], [0.4, 0.16, 0.12]]) },
+  egg:       { name: 'Egg', group: 'Larder', sw: [[0.93, 0.91, 0.85]], make: F('egg', [[0.93, 0.91, 0.85], [0.84, 0.86, 0.9], [0.95, 0.9, 0.78]]) },
+  bread:     { name: 'Bread roll', group: 'Larder', sw: [[0.74, 0.52, 0.22]], make: F('bread', [[0.74, 0.52, 0.22], [0.87, 0.68, 0.34], [0.5, 0.3, 0.14]]) },
+  knife:     { name: 'Knife', group: 'Larder', sw: [[0.3, 0.33, 0.38]], make: knife },
+  bottle:    { name: 'Wine bottle', group: 'Vessels', sw: [[0.1, 0.2, 0.13]], make: () => vessel({ pts: [[0, 1.76], [0.065, 1.76], [0.075, 1.62], [0.07, 1.3], [0.1, 1.05], [0.2, 0.84], [0.21, 0.4], [0.2, 0.03], [0.12, 0], [0, 0]], yc: 0.6, mass: 5, inR: 0.5,
+      col: [[0.07, 0.15, 0.11], [0.13, 0.22, 0.12], [0.22, 0.19, 0.08]], part: { len: 0.3, wid: 0.09, noiseF: 3, spec: 0.9 }, prox: [[0.24, 0.215], [0.6, 0.215], [0.92, 0.17], [1.25, 0.09], [1.58, 0.08]] }) },
+  flask:     { name: 'Wicker flask', group: 'Vessels', sw: [[0.62, 0.5, 0.24]], make: () => vessel({ pts: [[0, 1.5], [0.07, 1.5], [0.085, 1.4], [0.07, 1.12], [0.12, 0.95], [0.36, 0.66], [0.45, 0.36], [0.38, 0.06], [0.22, 0], [0, 0]], yc: 0.42, mass: 7,
+      col: [[0.15, 0.24, 0.2], [0.24, 0.33, 0.25], [0.1, 0.13, 0.14]], band: 0.56, c3: [0.64, 0.52, 0.25], part: { spec: 0.6, len: 0.3, wid: 0.09 }, prox: [[0.36, 0.44], [0.78, 0.24], [1.2, 0.09]] }) },
+  greenJar:  { name: 'Green olive jar', group: 'Vessels', sw: [[0.1, 0.38, 0.25]], make: () => vessel({ pts: [[0, 0.07], [0.3, 0.07], [0.4, 0.2], [0.42, 0.45], [0.36, 0.72], [0.34, 0.86], [0.4, 0.9], [0.42, 0.74], [0.49, 0.45], [0.46, 0.15], [0.34, 0], [0, 0]], yc: 0.38, mass: 9,
+      col: [[0.08, 0.34, 0.22], [0.16, 0.46, 0.3], [0.05, 0.2, 0.16]], band: 0.2, c3: [0.74, 0.64, 0.46], part: { spec: 0.7, len: 0.34, wid: 0.12 }, prox: [[0.4, 0.47]] }) },
+  gingerJar: { name: 'Ginger jar', group: 'Vessels', sw: [[0.42, 0.5, 0.6]], make: () => vessel({ pts: [[0, 0.8], [0.16, 0.8], [0.18, 0.72], [0.4, 0.6], [0.48, 0.38], [0.4, 0.12], [0.26, 0], [0, 0]], yc: 0.36, mass: 8,
+      col: [[0.4, 0.48, 0.58], [0.6, 0.64, 0.64], [0.28, 0.34, 0.5]], part: { spec: 0.5, len: 0.34, wid: 0.12 }, prox: [[0.38, 0.47]] }) },
+  jug:       { name: 'Stoneware jug', group: 'Vessels', sw: [[0.62, 0.58, 0.52]], make: () => vessel({ pts: [[0, 1.2], [0.1, 1.2], [0.12, 1.1], [0.1, 0.98], [0.2, 0.85], [0.4, 0.55], [0.42, 0.3], [0.3, 0.03], [0.2, 0], [0, 0]], yc: 0.42, mass: 8,
+      col: [[0.62, 0.58, 0.52], [0.72, 0.68, 0.56], [0.46, 0.44, 0.48]], part: { spec: 0.35, len: 0.34, wid: 0.12 }, prox: [[0.4, 0.42], [0.85, 0.2], [1.1, 0.11]],
+      handle: { path: [[0.08, 1.06], [0.3, 1.14], [0.5, 0.96], [0.5, 0.72], [0.36, 0.52]] } }) },
+  kettle:    { name: 'Pewter pitcher', group: 'Vessels', sw: [[0.4, 0.44, 0.52]], make: () => vessel({ pts: [[0, 1.15], [0.03, 1.12], [0.06, 1.03], [0.25, 0.96], [0.24, 0.88], [0.22, 0.72], [0.36, 0.5], [0.38, 0.25], [0.3, 0.02], [0.2, 0], [0, 0]], yc: 0.42, mass: 8,
+      col: [[0.36, 0.4, 0.48], [0.52, 0.56, 0.62], [0.2, 0.22, 0.3]], part: { spec: 0.8, len: 0.3, wid: 0.11 }, prox: [[0.36, 0.38], [0.8, 0.24]],
+      handle: { path: [[0.2, 0.9], [0.45, 0.96], [0.6, 0.76], [0.55, 0.52], [0.34, 0.4]], col: [[0.72, 0.54, 0.22], [0.82, 0.66, 0.3], [0.5, 0.34, 0.14]] } }) },
+  glass:     { name: 'Glass', group: 'Vessels', sw: [[0.6, 0.7, 0.74]], make: () => vessel({ pts: [[0, 0.48], [0.12, 0.5], [0.17, 0.7], [0.18, 0.95], [0.21, 0.95], [0.2, 0.66], [0.14, 0.44], [0.05, 0.38], [0.04, 0.14], [0.16, 0.03], [0.18, 0], [0, 0]], yc: 0.4, mass: 1.6,
+      col: [[0.52, 0.64, 0.7], [0.72, 0.8, 0.82], [0.36, 0.46, 0.58]], part: { spec: 0.9, tex: 384, len: 0.2, wid: 0.07 }, prox: [[0.7, 0.19]] }) },
+  compotier: { name: 'Compotier', group: 'Vessels', sw: WHITE, make: () => vessel({ pts: [[0, 0.6], [0.35, 0.62], [0.62, 0.74], [0.7, 0.86], [0.74, 0.86], [0.66, 0.7], [0.38, 0.56], [0.1, 0.5], [0.07, 0.3], [0.1, 0.12], [0.34, 0.03], [0.34, 0], [0, 0]], yc: 0.42, mass: 7,
+      col: WHITE, part: { spec: 0.4, len: 0.28, wid: 0.1 }, prox: [[0.26, 0.2]] }) },
+  bowl:      { name: 'Faience bowl', group: 'Vessels', sw: [[0.8, 0.84, 0.88]], make: () => vessel({ pts: [[0, 0.06], [0.3, 0.08], [0.5, 0.25], [0.56, 0.42], [0.6, 0.42], [0.54, 0.22], [0.34, 0.04], [0.25, 0], [0, 0]], yc: 0.15, mass: 4,
+      col: [[0.84, 0.86, 0.86], [0.66, 0.76, 0.88], [0.92, 0.86, 0.74]], part: { spec: 0.4, len: 0.26, wid: 0.09 }, prox: [[0, 0.3]] }) },
+  plate:     { name: 'Plate', group: 'Vessels', sw: WHITE, make: () => vessel({ pts: [[0, 0.05], [0.4, 0.04], [0.62, 0.07], [0.78, 0.13], [0.8, 0.12], [0.62, 0.03], [0.3, 0], [0, 0]], yc: 0.05, mass: 3,
+      col: WHITE, part: { spec: 0.3, len: 0.26, wid: 0.09 } }) },
+  basket:    { name: 'Basket', group: 'Vessels', sw: [[0.46, 0.33, 0.17]], make: () => vessel({ pts: [[0, 0.07], [0.5, 0.08], [0.74, 0.2], [0.8, 0.5], [0.87, 0.5], [0.8, 0.16], [0.56, 0], [0, 0]], yc: 0.18, mass: 4,
+      col: [[0.42, 0.3, 0.16], [0.56, 0.41, 0.2], [0.28, 0.2, 0.13]], part: { spec: 0.05, tex: 768, len: 0.26, wid: 0.07, noiseF: 5 }, prox: [[-0.1, 0.5]] }) },
+  tablecloth:{ name: 'White tablecloth', group: 'Cloth', sw: C_CLOTH, cloth: { W: 4.1, H: 3.1, col: C_CLOTH, crumple: 0.75 } },
+  napkin:    { name: 'Striped napkin', group: 'Cloth', sw: [[0.9, 0.88, 0.84]], cloth: { W: 2.3, H: 2.2, col: [[0.9, 0.89, 0.84], [0.8, 0.84, 0.88], [0.93, 0.87, 0.76]], crumple: 0.8, pat: 1, c3: [0.8, 0.45, 0.38], patP: [0, 0, 0.2, 0.045] } },
+  drape:     { name: 'Blue drapery', group: 'Cloth', sw: [[0.25, 0.38, 0.56]], cloth: { W: 3.4, H: 3.0, col: [[0.24, 0.36, 0.55], [0.38, 0.5, 0.66], [0.15, 0.22, 0.42]], crumple: 0.9, pat: 3, c3: [0.78, 0.83, 0.86], patP: [2.6, 0, 0, 0] } },
+};
+const WALLS = {
+  'Blue-grey':        { col: [[0.37, 0.46, 0.51], [0.43, 0.50, 0.47], [0.47, 0.47, 0.42]], noiseF: 0.55 },
+  'Ochre wallpaper':  { col: [[0.5, 0.42, 0.15], [0.62, 0.48, 0.17], [0.4, 0.4, 0.17]], noiseF: 0.6, pat: 2, c3: [0.13, 0.19, 0.46], patP: [1.25, 0.36, 0, 0] },
+  'Dark grey':        { col: [[0.29, 0.29, 0.3], [0.35, 0.35, 0.35], [0.23, 0.23, 0.27]], noiseF: 0.5 },
+  'Blue foliage':     { col: [[0.3, 0.44, 0.52], [0.4, 0.54, 0.56], [0.24, 0.36, 0.48]], noiseF: 0.6, pat: 3, c3: [0.17, 0.27, 0.4], patP: [1.5, 0, 0, 0] },
+  'Pale wash':        { col: [[0.62, 0.69, 0.7], [0.72, 0.75, 0.66], [0.64, 0.62, 0.72]], noiseF: 0.5 },
+};
+// [type, x, z, {y, yaw, into}] - cloths first, then vessels, then the fruit rains down
+const SCENES = {
+  'Apples and a napkin': { wall: 'Blue-grey', items: [['tablecloth', -0.25, 0.42, { yaw: 0.06 }], ['bottle', 0.15, -1.3], ['basket', -1.45, -0.55], ['plate', 1.55, -0.6],
+    ['redApple', -1.6, -0.5, 1], ['yelApple', -1.2, -0.75, 1], ['grnApple', -1.5, -0.3, 1], ['redApple', -1.1, -0.4, 1], ['yelApple', -1.75, -0.75, 1], ['redApple', -1.4, -0.6, 1.5],
+    ['bread', 1.45, -0.6, 1], ['bread', 1.7, -0.5, 1], ['bread', 1.55, -0.75, 1.3],
+    ['redApple', -0.5, 0.5], ['yelApple', 0.1, 0.8], ['redApple', 0.55, 0.35], ['grnApple', -0.1, 0.25], ['orange', 0.9, 0.9], ['redApple', -1.2, 0.9], ['yelApple', 1.3, 0.5], ['lemon', 2.4, 0.9], ['redApple', 2.6, 0.2]] },
+  'Kitchen table': { wall: 'Dark grey', items: [['napkin', 0.1, 0.55, { yaw: 0.5 }], ['greenJar', -0.15, -0.75], ['kettle', 1.5, -0.55, { yaw: 2.9 }],
+    ['yelApple', -2.3, 0.2], ['onion', 0.5, 0.2], ['onion', 0.2, 0.5], ['egg', 0.9, 0.5], ['egg', 1.15, 0.3], ['egg', 1.2, 0.65], ['knife', -0.3, 0.9, { yaw: -0.9 }]] },
+  'Compotier, glass and apples': { wall: 'Blue foliage', items: [['tablecloth', 0, 0.5, { yaw: -0.08 }], ['compotier', -1.0, -0.5], ['glass', 0.75, -0.9],
+    ['redApple', -1.2, -0.5, 1.2], ['peach', -0.8, -0.6, 1.2], ['yelApple', -1.0, -0.3, 1.2], ['grnApple', -0.95, -0.55, 1.7],
+    ['grnApple', -1.5, 0.7], ['redApple', -0.2, 0.3], ['yelApple', 0.2, 0.75], ['grnApple', 0.45, 0.2], ['redApple', 0.75, 0.6], ['redApple', 1.7, 0.3], ['knife', 1.8, 1.0, { yaw: 0.35 }]] },
+  'Ginger jar and melon': { wall: 'Pale wash', items: [['drape', -0.8, 0.3, { yaw: 0.1 }], ['napkin', 1.3, 0.5, { yaw: -0.4 }], ['greenJar', -0.9, -1.1], ['gingerJar', 0.35, -0.6], ['melon', -1.3, 0.1], ['plate', 1.3, 0.3],
+    ['peach', 1.1, 0.3, 1], ['redApple', 1.45, 0.2, 1], ['peach', 1.35, 0.5, 1], ['pear', 1.25, 0.3, 1.5], ['lemon', -0.3, 0.6], ['pear', 0.6, -1.3]] },
+  'Jug and pears': { wall: 'Pale wash', items: [['jug', -2.0, -0.6, { yaw: 2.6 }], ['plate', -1.3, 0.6], ['grnApple', -1.5, 0.55, 0.8], ['grnPear', -1.1, 0.65, 0.8],
+    ['pear', -0.2, -0.2], ['grnPear', 0.7, -0.3], ['grnApple', 0.1, 0.7], ['grnPear', 1.3, 0.2], ['pear', 2.1, 0.5], ['peach', 2.4, -0.2]] },
+  'Empty table': { wall: 'Blue-grey', items: [] },
+};
+
+// ───────────────────────────── parameters / UI ─────────────────────────────
+// dirty: 0 = shading only, 1 = re-bake strokes, 2 = re-scatter strokes + bake, 3 = reallocate maps + everything
+const UI = [
+  { group: 'Table', open: true },
+  { id:'scene', label:'Arrangement', type:'select', value:'Apples and a napkin', options: Object.keys(SCENES).map(k => [k, k]), on: v => loadScene(v) },
+  { id:'wall', label:'Wall', type:'select', value:'Blue-grey', options: Object.keys(WALLS).map(k => [k, k]), on: v => setWall(v) },
+  { id:'bend', label:'Cloth stiffness', type:'range', min:0, max:1, step:0.01, value:0.85, on: v => { PHY.bend = v; wakeAll(); } },
+  { id:'memory', label:'Crease memory', type:'range', min:0, max:1, step:0.01, value:0.25, on: v => { PHY.memory = v; },
+    hint:'How quickly the linen takes the shape it is left in, so folds you make stay made.' },
+  { id:'pause', label:'Freeze physics', type:'checkbox', value:false },
+  { id:'bump', label:'Bump the table', type:'button', on: () => bumpTable() },
+  { id:'clear', label:'Clear the table', type:'button', on: () => { clearAll(); } },
+
+  { group: 'Sound', open: true },
+  { id:'sound', label:'Sound', type:'checkbox', value:true, on: v => SND.enable(v) },
+  { id:'vol', label:'Volume', type:'range', min:0, max:1.25, step:0.01, value:0.8, on: () => SND.set() },
+  { id:'room', label:'Room', type:'range', min:0, max:1, step:0.01, value:0.35, on: () => SND.set(),
+    hint:'How much of the room is heard around the table. Nothing is recorded: every knock, ring, rumble and rustle is worked out from the collision that caused it. Best on headphones.' },
+
+  { group: 'View', open: false },
+  { id:'display', label:'Display', type:'select', value:'final', dirty:0, options:[
+      ['final','Finished painting'], ['albedo','Painted local colour only'], ['bounce','Bounced colour only (boosted)'],
+      ['light','Light without local colour'], ['normals','Painted normals'] ] },
+  { id:'paint', label:'Painterliness', type:'range', min:0, max:1, step:0.01, value:1, dirty:0,
+    hint:'0 = ordinary smooth normals, 1 = fully brushstroke-sampled normals.' },
+
+  { group: 'Brushwork', open: false },
+  { id:'size', label:'Stroke size', type:'range', min:0.4, max:2.5, step:0.05, value:1, dirty:2 },
+  { id:'coverage', label:'Coverage', type:'range', min:1, max:7, step:0.1, value:3.5, dirty:2 },
+  { id:'diag', label:'Parallel hatching', type:'range', min:0, max:1, step:0.01, value:0.6, dirty:1,
+    hint:'Share of strokes laid as parallel diagonal hatching; the rest follow each object\'s form.' },
+  { id:'diagAng', label:'Hatching angle°', type:'range', min:-90, max:90, step:1, value:32, dirty:1 },
+  { id:'jitter', label:'Direction jitter', type:'range', min:0, max:1, step:0.01, value:0.18, dirty:1 },
+  { id:'colVar', label:'Colour variation', type:'range', min:0, max:1.5, step:0.01, value:0.7, dirty:1,
+    hint:'Per-stroke shifts in value and warm/cool temperature, plus accent touches.' },
+  { id:'soft', label:'Edge softness', type:'range', min:0.02, max:1, step:0.01, value:0.2, dirty:1 },
+  { id:'dry', label:'Dry brush', type:'range', min:0, max:1, step:0.01, value:0.3, dirty:1 },
+  { id:'relief', label:'Bristle relief', type:'range', min:0, max:1.5, step:0.01, value:0.1, dirty:1 },
+  { id:'posQ', label:'Patchy shadows', type:'range', min:0, max:1, step:0.01, value:0.9, dirty:0,
+    hint:'Shadows and bounce are evaluated at each stroke\'s anchor position, so their edges break into strokes too.' },
+  { id:'reseed', label:'Repaint (new strokes)', type:'button', on: () => { seed = (Math.random() * 1e9) | 0; dirty = Math.max(dirty, 2); } },
+
+  { group: 'Light & colour', open: false },
+  { id:'lightAz', label:'Light azimuth°', type:'range', min:-180, max:180, step:1, value:-52, dirty:0 },
+  { id:'lightEl', label:'Light elevation°', type:'range', min:5, max:89, step:1, value:44, dirty:0 },
+  { id:'sway', label:'Slowly move light', type:'checkbox', value:true, dirty:0 },
+  { id:'key', label:'Key light', type:'range', min:0, max:5, step:0.05, value:2.0, dirty:0 },
+  { id:'warm', label:'Light warmth', type:'range', min:0, max:1, step:0.01, value:0.6, dirty:0 },
+  { id:'amb', label:'Cool sky fill', type:'range', min:0, max:2, step:0.01, value:0.5, dirty:0 },
+  { id:'cool', label:'Fill coolness', type:'range', min:0, max:1, step:0.01, value:0.7, dirty:0 },
+  { id:'bounce', label:'Colour bleeding', type:'range', min:0, max:5, step:0.05, value:2.4, dirty:0,
+    hint:'Light bounced between objects, the cloth and the table. Physically ≈1; painters exaggerate it.' },
+  { id:'ao', label:'Contact shading', type:'range', min:0, max:1.5, step:0.01, value:0.9, dirty:0 },
+  { id:'shK', label:'Shadow sharpness', type:'range', min:1.5, max:30, step:0.5, value:7, dirty:0 },
+  { id:'sat', label:'Saturation', type:'range', min:0.4, max:1.8, step:0.01, value:1.15, dirty:0 },
+  { id:'expo', label:'Exposure', type:'range', min:0.3, max:2, step:0.01, value:0.85, dirty:0 },
+
+  { group: 'Finish', open: false },
+  { id:'outline', label:'Blue contours', type:'range', min:0, max:1, step:0.01, value:0.45, dirty:0 },
+  { id:'lineW', label:'Contour width', type:'range', min:0.5, max:6, step:0.1, value:1.6, dirty:0 },
+  { id:'wobble', label:'Edge wobble (px)', type:'range', min:0, max:10, step:0.1, value:2.5, dirty:0 },
+  { id:'grain', label:'Canvas grain', type:'range', min:0, max:0.4, step:0.01, value:0.1, dirty:0 },
+  { id:'quality', label:'Map resolution', type:'select', value:'1', dirty:3, options:[['0.5','Low'],['1','Medium'],['1.5','High']] },
+];
+const P = {}, EL = {};
+let dirty = 3, seed = 7;
+const params = new URLSearchParams(location.search);
+function fmt(v, step) { return step >= 1 ? String(v) : v.toFixed(2); }
+(function buildUI() {
+  const root = document.getElementById('ui'); let box = root;
+  for (const s of UI) {
+    if (s.group) { const d = document.createElement('details'); d.open = !!s.open;
+      d.innerHTML = `<summary>${s.group}</summary>`; root.appendChild(d); box = d; continue; }
+    const row = document.createElement('div'); row.className = 'row';
+    const lab = document.createElement('label'); lab.textContent = s.label; lab.htmlFor = 'p_' + s.id;
+    let inp, out = null;
+    if (s.type === 'button') {
+      row.className = 'row wide'; lab.textContent = '';
+      inp = document.createElement('button'); inp.textContent = s.label; inp.onclick = () => s.on();
+    } else {
+      const v = params.has(s.id) ? params.get(s.id) : s.value;
+      if (s.type === 'select') { row.className = 'row wide'; inp = document.createElement('select');
+        for (const [val, text] of s.options) inp.add(new Option(text, val)); inp.value = v; P[s.id] = inp.value;
+      } else if (s.type === 'checkbox') { row.className = 'row wide'; inp = document.createElement('input'); inp.type = 'checkbox';
+        inp.checked = (v === true || v === 'true' || v === '1'); P[s.id] = inp.checked;
+      } else { inp = document.createElement('input'); inp.type = 'range';
+        inp.min = s.min; inp.max = s.max; inp.step = s.step; inp.value = v; P[s.id] = +inp.value;
+        out = document.createElement('output'); out.textContent = fmt(P[s.id], s.step); }
+      inp.addEventListener('input', () => {
+        P[s.id] = s.type === 'checkbox' ? inp.checked : s.type === 'range' ? +inp.value : inp.value;
+        if (out) out.textContent = fmt(P[s.id], s.step);
+        dirty = Math.max(dirty, s.dirty || 0);
+        if (s.on) s.on(P[s.id]);
+      });
+    }
+    inp.id = 'p_' + s.id; EL[s.id] = { inp, out, spec: s };
+    row.append(lab, inp); if (out) row.append(out); box.appendChild(row);
+    if (s.hint) { const h = document.createElement('div'); h.className = 'hint'; h.textContent = s.hint; box.appendChild(h); }
+  }
+})();
+function setParam(id, v) { P[id] = v; const e = EL[id]; e.inp.value = v; if (e.out) e.out.textContent = fmt(+v, e.spec.step); }
+PHY.bend = P.bend; PHY.memory = P.memory;
+
+// ───────────────────────────── GL setup ─────────────────────────────
+const canvas = document.getElementById('c');
+const gl = canvas.getContext('webgl2', { antialias: false, alpha: false });
+function fail(msg) { const e = document.getElementById('err'); e.style.display = 'flex'; e.textContent = msg; throw new Error(msg); }
+if (!gl) fail('This demo needs WebGL2, which is not available in this browser.');
+if (!gl.getExtension('EXT_color_buffer_float')) fail('This demo needs float render targets (EXT_color_buffer_float), which this GPU/browser does not offer.');
+function compile(type, src) { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) fail('Shader compile error: ' + gl.getShaderInfoLog(s)); return s; }
+function program(vs, fs) { const p = gl.createProgram();
+  gl.attachShader(p, compile(gl.VERTEX_SHADER, vs)); gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs)); gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) fail('Program link error: ' + gl.getProgramInfoLog(p)); p.u = {}; return p; }
+const U = (p, n) => (n in p.u) ? p.u[n] : (p.u[n] = gl.getUniformLocation(p, n));
+
+// 1) Bake the true normals and positions of an object into its own UV space.
+const VS_BASE = `#version 300 es
+layout(location=0) in vec3 aPos; layout(location=1) in vec3 aNrm; layout(location=2) in vec2 aUV;
+out vec3 vN; out vec3 vP;
+void main(){ vN = aNrm; vP = aPos; gl_Position = vec4(aUV*2.0-1.0, 0.0, 1.0); }`;
+const FS_BASE = `#version 300 es
+precision highp float; in vec3 vN; in vec3 vP;
+layout(location=0) out vec4 oN; layout(location=1) out vec4 oP;
+void main(){ oN = vec4(normalize(vN), 1.0); oP = vec4(vP, 1.0); }`;
+
+// 2a) Start each painted map from the un-painted values…
+const VS_QUAD = `#version 300 es
+out vec2 vUV;
+void main(){ vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)); vUV = p; gl_Position = vec4(p*2.0-1.0, 0.0, 1.0); }`;
+// Local colour of an object: two colours blended across it (the red and yellow sides of an apple) plus patches of a
+// third; optionally a band of a fourth below some height (wicker, unglazed clay) or a printed pattern.
+const GLSL_COLOR = `
+uniform vec3 uC0, uC1, uC2, uC3, uCenter, uAxis; uniform float uNoiseF, uBandY; uniform int uPat; uniform vec4 uPatP;
+float h3(vec3 p){ return fract(sin(dot(p, vec3(127.1,311.7,74.7)))*43758.5453); }
+float n3(vec3 p){ vec3 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
+  return mix(mix(mix(h3(i),h3(i+vec3(1,0,0)),f.x), mix(h3(i+vec3(0,1,0)),h3(i+vec3(1,1,0)),f.x), f.y),
+             mix(mix(h3(i+vec3(0,0,1)),h3(i+vec3(1,0,1)),f.x), mix(h3(i+vec3(0,1,1)),h3(i+vec3(1,1,1)),f.x), f.y), f.z); }
+vec3 objColor(vec3 p){
+  float n1 = n3(p*uNoiseF + 7.0), n2 = n3(p*uNoiseF*1.9 + 23.0);
+  float t = dot(uAxis,uAxis) > 0.0 ? mix(dot(normalize(p-uCenter), uAxis)*0.5+0.5, n1, 0.4) : n1;
+  vec3 c = mix(uC0, uC1, smoothstep(0.42, 0.9, t));
+  c = mix(c, uC2, smoothstep(0.58, 0.85, n2)*0.6);
+  if (uBandY > -50.0) c = mix(c, uC3*(0.8 + 0.4*n1), smoothstep(0.02, -0.02, p.y - uBandY + 0.06*(n2-0.5)));
+  if (uPat == 1) {                                        // a stripe a little way in from the hem
+    float d = min(min(p.x, uPatP.x - p.x), min(p.z, uPatP.y - p.z));
+    c = mix(c, uC3, 0.6*smoothstep(0.03, 0.0, abs(d - uPatP.z) - uPatP.w));
+  } else if (uPat == 2) {                                 // wallpaper: four-petalled motifs on a staggered grid
+    vec2 g = p.xy/uPatP.x; g.x += 0.5*floor(g.y); vec2 f = (fract(g) - 0.5)*uPatP.x; f = abs(f);
+    float petal = min(f.x*3.2 + f.y, f.y*3.2 + f.x) - uPatP.y;
+    c = mix(c, uC3, smoothstep(0.03, -0.03, petal)*step(0.06, max(f.x, f.y)));
+  } else if (uPat == 3) {                                 // loose leafy blotches
+    float n = n3(p*uPatP.x + 31.0)*0.7 + n3(p*uPatP.x*2.3 + 5.0)*0.3;
+    c = mix(c, uC3, 0.8*smoothstep(0.54, 0.6, n));
+  }
+  return c;
+}`;
+const FS_FILL = `#version 300 es
+precision highp float; in vec2 vUV;
+uniform sampler2D uNrm, uPos; uniform vec3 uBBmin, uBBsize; uniform float uDyn; uniform vec2 uRest;
+${GLSL_COLOR}
+layout(location=0) out vec4 oN; layout(location=1) out vec4 oC; layout(location=2) out vec4 oP;
+void main(){ vec3 p = texture(uPos, vUV).xyz;
+  vec3 pc = uDyn > 0.5 ? vec3(vUV.x*uRest.x, 0.0, vUV.y*uRest.y) : p;
+  oN = vec4(normalize(texture(uNrm, vUV).xyz)*0.5+0.5, 1.0); oC = vec4(objColor(pc), 1.0); oP = vec4((p-uBBmin)/uBBsize, 1.0); }`;
+
+// 2b) …then paint strokes. Each stroke carries ONE normal, ONE colour and ONE position, picked up at its anchor.
+// Rigid things are painted in their own frame (and repainted when they have turned, so the hatching keeps its
+// direction on the canvas); cloth is repainted every frame it moves, from its current shape.
+const VS_STROKE = `#version 300 es
+precision highp float;
+layout(location=0) in vec2 aUV; layout(location=1) in vec3 aPu; layout(location=2) in vec3 aPv;
+layout(location=3) in vec4 aRnd; layout(location=4) in vec3 aP;
+uniform sampler2D uNrm, uPos;
+uniform vec2 uWrap, uRest; uniform mat3 uRotT;
+uniform float uTexel, uLen, uWid, uDiag, uDiagAng, uJitter, uVar, uDyn;
+${GLSL_COLOR}
+flat out vec3 vN; flat out vec3 vT; flat out vec3 vB; flat out vec2 vMisc; flat out vec3 vCol; flat out vec3 vP;
+out vec2 vQ;
+vec3 nrm(vec2 uv){ return textureLod(uNrm, uv, 0.0).xyz; }
+vec3 pos(vec2 uv){ return textureLod(uPos, uv, 0.0).xyz; }
+void main(){
+  vec2 q = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1))*2.0-1.0;
+  int c = gl_InstanceID % 9;                                // wrapped copies so strokes cross UV seams
+  vec2 off = vec2(float(c % 3 - 1), float(c / 3 - 1));
+  if (dot(abs(off), 1.0 - uWrap) > 0.5) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
+  vec3 Pu = aPu, Pv = aPv, Pa = aP, Pc = aP;
+  if (uDyn > 0.5) { float e2 = 2.0*uTexel;
+    Pa = pos(aUV); Pu = (pos(aUV+vec2(e2,0.0)) - pos(aUV-vec2(e2,0.0)))/(2.0*e2); Pv = (pos(aUV+vec2(0.0,e2)) - pos(aUV-vec2(0.0,e2)))/(2.0*e2);
+    Pc = vec3(aUV.x*uRest.x, 0.0, aUV.y*uRest.y); }
+  vec3 N = normalize(nrm(aUV));
+  float E = dot(Pu,Pu), F = dot(Pu,Pv), G = dot(Pv,Pv);
+  float det = max(E*G - F*F, 1e-9);
+  #define PINV(d) (vec2(G*dot(Pu,d) - F*dot(Pv,d), E*dot(Pv,d) - F*dot(Pu,d))/det)
+  vec3 t0 = normalize(Pu - N*dot(N,Pu));
+  vec3 b0 = cross(N, t0);
+  vec3 d0 = t0;
+  if (aRnd.x < uDiag) {
+    // parallel hatching: one shared diagonal, projected onto the surface
+    vec3 D = uRotT*vec3(sin(uDiagAng), cos(uDiagAng), 0.0);
+    vec3 p = D - N*dot(N,D);
+    if (dot(p,p) > 1e-3) d0 = normalize(p);
+  } else {
+    // follow the form: the tangent direction along which the normal changes least
+    float e = 3.0*uTexel;
+    vec3 Nu = (nrm(aUV+vec2(e,0.0)) - nrm(aUV-vec2(e,0.0)))/(2.0*e);
+    vec3 Nv = (nrm(aUV+vec2(0.0,e)) - nrm(aUV-vec2(0.0,e)))/(2.0*e);
+    float best = 1e30;
+    for (int k = 0; k < 16; k++) {
+      float a = float(k)*3.14159265/16.0;
+      vec3 d = cos(a)*t0 + sin(a)*b0;
+      vec2 w = PINV(d);
+      float m = length(w.x*Nu + w.y*Nv);
+      if (m < best) { best = m; d0 = d; }
+    }
+  }
+  float a = (aRnd.y-0.5)*uJitter*3.14159265;
+  vec3 T = cos(a)*d0 + sin(a)*cross(N,d0);
+  vec3 B = cross(N,T);
+  float hl = 0.5*uLen*(0.75 + 0.5*aRnd.z);
+  float hw = 0.5*uWid*(0.7 + 0.6*aRnd.w);
+  vec2 uvT = PINV(T)*hl, uvB = PINV(B)*hw;
+  float m = max(length(uvT), length(uvB));
+  if (m > 0.3) { uvT *= 0.3/m; uvB *= 0.3/m; }
+  vec2 uv = aUV + off + q.x*uvT + q.y*uvB;
+  vN = N; vT = T; vB = B; vP = Pa; vQ = q;
+  vMisc = vec2(aRnd.x + aRnd.w*7.0, hw/hl);
+  // one colour per stroke: local colour at the anchor, nudged in value and temperature, with the odd accent touch
+  float r1 = fract(aRnd.x*53.7 + aRnd.y*11.3), r2 = fract(aRnd.z*91.1 + aRnd.w*29.9), r3 = fract(aRnd.y*71.3 + aRnd.z*17.7);
+  vec3 col = objColor(Pc);
+  if (r3 < 0.12*uVar) col = mix(col, uC2, 0.55);
+  col *= 1.0 + 0.3*uVar*(r1-0.5);
+  col *= mix(vec3(1.0), r2 > 0.5 ? vec3(1.12,1.0,0.84) : vec3(0.86,0.98,1.16), uVar*abs(r2-0.5)*1.2);
+  vCol = col;
+  gl_Position = vec4(uv*2.0-1.0, 0.0, 1.0);
+}`;
+const FS_STROKE = `#version 300 es
+precision highp float;
+flat in vec3 vN; flat in vec3 vT; flat in vec3 vB; flat in vec2 vMisc; flat in vec3 vCol; flat in vec3 vP;
+in vec2 vQ;
+uniform float uSoft, uRelief, uDry, uVar; uniform vec3 uBBmin, uBBsize;
+layout(location=0) out vec4 oN; layout(location=1) out vec4 oC; layout(location=2) out vec4 oP;
+const float BR = 6.0;
+float hash(float n){ return fract(sin(n)*43758.5453123); }
+float hash2(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7)))*43758.5453123); }
+float vnoise(float x){ float i=floor(x), f=fract(x); f=f*f*(3.0-2.0*f); return mix(hash(i),hash(i+1.0),f); }
+float vnoise2(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
+  return mix(mix(hash2(i),hash2(i+vec2(1,0)),f.x), mix(hash2(i+vec2(0,1)),hash2(i+vec2(1,1)),f.x), f.y); }
+float height(vec2 q, float seed){ return vnoise2(vec2(q.y*BR + seed*37.0, q.x*1.3 + seed*11.0)); }
+void main(){
+  float seed = vMisc.x, s = vQ.x, t = vQ.y;
+  float endS = 1.0 - 0.33*vnoise(t*BR + seed*91.0);
+  float sn = abs(s)/endS;
+  float body = 1.0 - smoothstep(1.0-uSoft, 1.0, sn);
+  float halfw = mix(1.0, sqrt(max(1.0 - sn*sn, 0.0)), 0.6);
+  float side = 1.0 - smoothstep(1.0-uSoft, 1.0, abs(t)/max(halfw, 1e-3));
+  float h = height(vQ, seed);
+  float a = body*side*mix(1.0, smoothstep(0.25, 0.6, h + (1.0-sn)*0.35), uDry);
+  if (a < 0.003) discard;
+  vec3 N = vN;
+  if (uRelief > 0.0) {
+    const float e = 0.02;
+    float dhs = (height(vQ+vec2(e,0.0), seed) - h)/e, dht = (height(vQ+vec2(0.0,e), seed) - h)/e;
+    N = normalize(N - uRelief/BR*(dhs*vMisc.y*vT + dht*vB));
+  }
+  oN = vec4(N*0.5+0.5, a);
+  oC = vec4(vCol*(1.0 + 0.12*uVar*(h-0.5)), a);
+  oP = vec4((vP-uBBmin)/uBBsize, a);
+}`;
+
+// 3) Light the scene from the painted maps.
+const MAXS = 40;
+const VS_MESH = `#version 300 es
+layout(location=0) in vec3 aPos; layout(location=1) in vec3 aNrm; layout(location=2) in vec2 aUV; layout(location=3) in vec2 aAO;
+uniform mat4 uMVP, uModel;
+out vec3 vPos; out vec3 vNrm; out vec2 vUV; out vec2 vAO;
+void main(){ vec4 w = uModel*vec4(aPos,1.0); vPos = w.xyz; vNrm = mat3(uModel)*aNrm; vUV = aUV; vAO = aAO; gl_Position = uMVP*w; }`;
+const FS_MESH = `#version 300 es
+precision highp float;
+in vec3 vPos; in vec3 vNrm; in vec2 vUV; in vec2 vAO;
+uniform sampler2D uTN, uTC, uTP;
+uniform mat4 uModel;
+uniform vec3 uBBmin, uBBsize, uLight, uCam, uKey, uSky, uGround;
+uniform vec4 uSph[${MAXS}]; uniform vec3 uSphCol[${MAXS}]; uniform int uNumSph; uniform ivec2 uOwn;
+uniform float uPaint, uPosQ, uBounce, uAO, uShK, uSpec, uSat, uExpo, uId, uTwo;
+uniform int uDisplay;
+out vec4 o;
+// Analytic soft shadow of a sphere (after Inigo Quilez).
+float sphShadow(vec3 ro, vec3 rd, vec4 s, float k){
+  vec3 oc = ro - s.xyz; float b = dot(oc, rd), c = dot(oc,oc) - s.w*s.w, h = b*b - c;
+  float d = -s.w + sqrt(max(0.0, s.w*s.w - h)), t = -b - sqrt(max(0.0, h));
+  return t < 0.0 ? 1.0 : smoothstep(0.0, 1.0, k*d/t);
+}
+void main(){
+  vec3 Ng = normalize(vNrm);
+  float flip = (uTwo > 0.5 && dot(Ng, uCam - vPos) < 0.0) ? -1.0 : 1.0;      // cloth is seen from both sides
+  vec3 N = flip*normalize(mix(Ng, mat3(uModel)*(texture(uTN, vUV).xyz*2.0-1.0), uPaint));
+  vec3 alb = pow(texture(uTC, vUV).rgb, vec3(2.2));
+  vec3 Pp = mix(vPos, (uModel*vec4(uBBmin + texture(uTP, vUV).xyz*uBBsize, 1.0)).xyz, uPosQ*uPaint);   // the stroke's anchor position
+  vec3 L = normalize(uLight);
+  float sh = vAO.y, ao = mix(1.0, vAO.x, uAO*0.8);              // vAO: creases and self-shadow of cloth
+  vec3 bounce = vec3(0.0);
+  // Every object is stood in for by a few spheres. Each one casts a soft shadow, occludes the sky,
+  // and - being lit itself - throws its own colour back onto whatever faces it.
+  for (int j = 0; j < ${MAXS}; j++) {
+    if (j >= uNumSph) break;
+    if (j >= uOwn.x && j < uOwn.x + uOwn.y) continue;
+    vec4 S = uSph[j];
+    sh = min(sh, sphShadow(Pp, L, S, uShK));
+    vec3 d = S.xyz - Pp; float l = length(d); vec3 dir = d/l;
+    float ff = S.w*S.w/max(l*l, S.w*S.w)*max(dot(N,dir), 0.0);       // how much of my view it fills
+    ao *= 1.0 - min(uAO*ff, 0.95);
+    float e = max(dot(-dir, L), 0.0)*0.85 + 0.15;                    // how lit its near side is
+    bounce += uSphCol[j]*e*ff;
+  }
+  float ndl = max(dot(N,L), 0.0);
+  vec3 key = uKey*ndl*sh*mix(1.0, vAO.x, 0.8*uTwo);
+  vec3 sky = uSky*(0.6 + 0.4*N.y)*ao;
+  vec3 ground = uGround*uKey*max(L.y, 0.0)*(0.5 - 0.5*N.y)*0.2*mix(1.0, ao, 0.5);   // light coming back up off the cloth / table
+  vec3 ind = (bounce*uKey*0.9 + ground)*uBounce;
+  vec3 col;
+  if (uDisplay == 1) col = alb;
+  else if (uDisplay == 2) col = ind*2.5;
+  else if (uDisplay == 3) col = 0.5*(key + sky + ind);
+  else if (uDisplay == 4) { o = vec4(N*0.5+0.5, uId); return; }
+  else {
+    col = alb*(key + sky + ind);
+    vec3 H = normalize(L + normalize(uCam - vPos));
+    col += uSpec*pow(max(dot(N,H), 0.0), 40.0)*sh*uKey*0.3;
+  }
+  if (uDisplay != 1) col *= uExpo;
+  float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
+  col = max(mix(vec3(lum), col, uSat), 0.0);
+  col = clamp(col*(2.51*col + 0.03)/(col*(2.43*col + 0.59) + 0.14), 0.0, 1.0);
+  o = vec4(pow(col, vec3(1.0/2.2)), uId);
+}`;
+
+
+// 4) Finish: wobble the edges a little, draw broken dark-blue contours where object IDs change, add grain.
+const FS_POST = `#version 300 es
+precision highp float; in vec2 vUV;
+uniform sampler2D uScene; uniform vec2 uRes; uniform float uWobble, uOutline, uLineW, uGrain, uPx;
+out vec4 o;
+float hash2(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7)))*43758.5453123); }
+float vn(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
+  return mix(mix(hash2(i),hash2(i+vec2(1,0)),f.x), mix(hash2(i+vec2(0,1)),hash2(i+vec2(1,1)),f.x), f.y); }
+void main(){
+  vec2 px = gl_FragCoord.xy/uPx;                                    // CSS pixels, so the look is independent of DPI
+  mat2 R = mat2(0.80, 0.60, -0.60, 0.80);
+  vec2 q = R*px;
+  vec2 w = vec2(vn(q*vec2(0.035,0.11)) + 0.5*vn(q*vec2(0.09,0.3)+9.0), vn(q*vec2(0.035,0.11)+41.0) + 0.5*vn(q*vec2(0.09,0.3)+77.0)) - 0.75;
+  vec2 uv = vUV + w*uWobble*uPx/uRes;
+  vec4 c = texture(uScene, uv);
+  float r = uLineW*uPx*(0.45 + 1.1*vn(px*0.02 + 5.0));
+  float e = 0.0;
+  for (int k = 0; k < 8; k++) {
+    float a = float(k)*0.7853982;
+    float id = texture(uScene, uv + vec2(cos(a), sin(a))*r/uRes).a;
+    e += step(0.006, abs(id - c.a));
+  }
+  e = smoothstep(0.0, 0.6, e/8.0)*smoothstep(0.22, 0.5, vn(px*0.03 + 17.0) + 0.25);
+  vec3 col = mix(c.rgb, vec3(0.08, 0.12, 0.30), e*uOutline);
+  float g = vn(px*0.9)*0.6 + vn(px*0.31 + 3.0)*0.4;
+  col *= 1.0 + (g-0.5)*uGrain;
+  o = vec4(col, 1.0);
+}`;
+const pBase = program(VS_BASE, FS_BASE), pFill = program(VS_QUAD, FS_FILL), pStroke = program(VS_STROKE, FS_STROKE),
+      pMesh = program(VS_MESH, FS_MESH), pPost = program(VS_QUAD, FS_POST);
+const emptyVAO = gl.createVertexArray();
+
+// ───────────────────────────── painted parts ─────────────────────────────
+// Every rigid prop is one or two "parts" (a jug and its handle), each with its own mesh and painted maps in the
+// prop's own frame. A cloth is one part whose mesh follows the simulation.
+const OBJ = [], freeIds = []; let nextId = 1;
+const I4 = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1], I3 = [1,0,0, 0,1,0, 0,0,1];
+const lin = c => c.map(v => Math.pow(v, 2.2));
+const _a = [0,0,0], _b = [0,0,0];
+function derivs(ob, u, v, Pu, Pv) {
+  const h = 1e-4, vv = ob.wrapV ? v : Math.min(Math.max(v, 2e-3), 1 - 2e-3);
+  ob.f(u + h, vv, _a); ob.f(u - h, vv, _b); for (let k = 0; k < 3; k++) Pu[k] = (_a[k] - _b[k]) / (2 * h);
+  ob.f(u, vv + h, _a); ob.f(u, vv - h, _b); for (let k = 0; k < 3; k++) Pv[k] = (_a[k] - _b[k]) / (2 * h);
+}
+function meshBuffers(ob, data, idx, dynamic) {
+  ob.vao = gl.createVertexArray(); gl.bindVertexArray(ob.vao);
+  ob.vbo = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, ob.vbo); gl.bufferData(gl.ARRAY_BUFFER, data, dynamic ? gl.DYNAMIC_DRAW : gl.STATIC_DRAW);
+  [[0, 3, 0], [1, 3, 12], [2, 2, 24], [3, 2, 32]].forEach(([loc, n, off]) => { gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, n, gl.FLOAT, false, 40, off); });
+  ob.ibo = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ob.ibo); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
+  gl.bindVertexArray(null);
+  ob.count = idx.length; ob.svao = gl.createVertexArray(); ob.svbo = gl.createBuffer();
+}
+function gridIndex(nu, nv) { const W = nu + 1, idx = new Uint32Array(nu * nv * 6); let k = 0;
+  for (let j = 0; j < nv; j++) for (let i = 0; i < nu; i++) { const a = j * W + i, b = a + 1, c = a + W, d = c + 1;
+    idx[k++] = a; idx[k++] = c; idx[k++] = b; idx[k++] = b; idx[k++] = c; idx[k++] = d; } return idx; }
+function buildMesh(ob) {
+  const nu = ob.nu, nv = ob.nv, W = nu + 1, H = nv + 1, ST = 10;
+  const data = new Float32Array(W * H * ST), p = [0,0,0], Pu = [0,0,0], Pv = [0,0,0];
+  const mn = [1e9,1e9,1e9], mx = [-1e9,-1e9,-1e9], mean = [0,0,0];
+  for (let j = 0; j < H; j++) for (let i = 0; i < W; i++) {
+    const u = i / nu, v = j / nv, o = (j * W + i) * ST;
+    ob.f(u, v, p); derivs(ob, u, v, Pu, Pv);
+    const nx = Pu[1]*Pv[2] - Pu[2]*Pv[1], ny = Pu[2]*Pv[0] - Pu[0]*Pv[2], nz = Pu[0]*Pv[1] - Pu[1]*Pv[0], l = Math.hypot(nx, ny, nz) || 1;
+    data.set([p[0], p[1], p[2], nx / l, ny / l, nz / l, u, v, 1, 1], o);
+    for (let k = 0; k < 3; k++) { mn[k] = Math.min(mn[k], p[k]); mx[k] = Math.max(mx[k], p[k]); mean[k] += p[k] / (W * H); }
+  }
+  let flux = 0;                                              // make the normals face outward
+  if (ob.refUp != null) flux = -data[Math.round(ob.refUp * nv) * W * ST + 4];                // underside of a turned vessel faces down
+  else if (ob.refTube) { const o = Math.round(nv / 2) * W * ST, c = crom(ob.refTube, 0.5); flux = (data[o] - c[0]) * data[o + 3] + (data[o + 1] - c[1]) * data[o + 4]; }
+  else if (ob.hint) for (let o = 0; o < data.length; o += ST) flux += ob.hint[0]*data[o+3] + ob.hint[1]*data[o+4] + ob.hint[2]*data[o+5];
+  else for (let o = 0; o < data.length; o += ST) flux += (data[o]-mean[0])*data[o+3] + (data[o+1]-mean[1])*data[o+4] + (data[o+2]-mean[2])*data[o+5];
+  if (flux < 0) for (let o = 0; o < data.length; o += ST) { data[o+3] *= -1; data[o+4] *= -1; data[o+5] *= -1; }
+  const cdf = new Float64Array(nu * nv); let acc = 0;
+  const P3 = (i, j) => { const o = (j * W + i) * ST; return [data[o], data[o+1], data[o+2]]; };
+  const triArea = (a, b, c) => { const x1 = b[0]-a[0], y1 = b[1]-a[1], z1 = b[2]-a[2], x2 = c[0]-a[0], y2 = c[1]-a[1], z2 = c[2]-a[2];
+    return 0.5 * Math.hypot(y1*z2 - z1*y2, z1*x2 - x1*z2, x1*y2 - y1*x2); };
+  for (let j = 0; j < nv; j++) for (let i = 0; i < nu; i++) {
+    acc += triArea(P3(i, j), P3(i+1, j), P3(i, j+1)) + triArea(P3(i+1, j+1), P3(i, j+1), P3(i+1, j)); cdf[j * nu + i] = acc; }
+  meshBuffers(ob, data, gridIndex(nu, nv), false);
+  ob.cdf = cdf; ob.area = acc; ob.bbMin = mn.map(v => v - 0.01); ob.bbSize = mx.map((v, k) => v - mn[k] + 0.02);
+}
+function buildClothMesh(ob) {
+  const c = ob.cloth; ob.nu = c.nx - 1; ob.nv = c.ny - 1; ob.vdata = new Float32Array(c.n * 10);
+  for (let j = 0; j < c.ny; j++) for (let i = 0; i < c.nx; i++) { const o = (j * c.nx + i) * 10; ob.vdata[o + 6] = i / ob.nu; ob.vdata[o + 7] = j / ob.nv; }
+  meshBuffers(ob, ob.vdata, gridIndex(ob.nu, ob.nv), true); ob.area = c.W * c.H; ob.bbMin = [0,0,0]; ob.bbSize = [1,1,1]; ob.ver = -1;
+}
+function updateClothMesh(ob, Ld) {          // positions, normals, a crease-darkening term and the folds' own cast shadows, from the particles
+  const c = ob.cloth, nx = c.nx, ny = c.ny, x = c.x, d = ob.vdata, mn = [1e9,1e9,1e9], mx = [-1e9,-1e9,-1e9], iL = 1 / c.L;
+  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) { const q = j * nx + i, a = q * 3, o = q * 10;
+    const l = (i > 0 ? q - 1 : q) * 3, r = (i < nx - 1 ? q + 1 : q) * 3, dn = (j > 0 ? q - nx : q) * 3, up = (j < ny - 1 ? q + nx : q) * 3;
+    const ux = x[r] - x[l], uy = x[r + 1] - x[l + 1], uz = x[r + 2] - x[l + 2], vx = x[up] - x[dn], vy = x[up + 1] - x[dn + 1], vz = x[up + 2] - x[dn + 2];
+    let nX = vy * uz - vz * uy, nY = vz * ux - vx * uz, nZ = vx * uy - vy * ux; const ln = Math.hypot(nX, nY, nZ) || 1; nX /= ln; nY /= ln; nZ /= ln;
+    const l2 = (i > 1 ? q - 2 : q) * 3, r2 = (i < nx - 2 ? q + 2 : q) * 3, d2 = (j > 1 ? q - 2 * nx : q) * 3, u2 = (j < ny - 2 ? q + 2 * nx : q) * 3;
+    const cc = ((x[l2] + x[r2] + x[d2] + x[u2]) * 0.25 - x[a]) * nX + ((x[l2 + 1] + x[r2 + 1] + x[d2 + 1] + x[u2 + 1]) * 0.25 - x[a + 1]) * nY + ((x[l2 + 2] + x[r2 + 2] + x[d2 + 2] + x[u2 + 2]) * 0.25 - x[a + 2]) * nZ;
+    d[o] = x[a]; d[o + 1] = x[a + 1]; d[o + 2] = x[a + 2]; d[o + 3] = nX; d[o + 4] = nY; d[o + 5] = nZ; d[o + 8] = Math.min(1, Math.max(0.3, 1 - 1.6 * Math.abs(cc) * iL));
+    // march towards the light across the neighbouring cloth (treated locally as a height field)
+    let sh = 1; const sx = (i > 0 && i < nx - 1) ? 0.5 : 1, sz = (j > 0 && j < ny - 1) ? 0.5 : 1, a11 = ux * sx, a21 = uz * sx, a12 = vx * sz, a22 = vz * sz, det = a11 * a22 - a12 * a21;
+    if (Math.abs(det) > 0.25 * c.L * c.L) for (let k = 1; k <= 10; k++) { const t = k * 0.085, hx = Ld[0] * t, hz = Ld[2] * t, gi = Math.round(i + (hx * a22 - hz * a12) / det), gj = Math.round(j + (hz * a11 - hx * a21) / det);
+      if (gi < 0 || gj < 0 || gi >= nx || gj >= ny) break;
+      const over = x[(gj * nx + gi) * 3 + 1] - (x[a + 1] + Ld[1] * t) - 0.015; if (over > 0) { const s = 1 - Math.min(1, over * 14); if (s < sh) sh = s; } }
+    d[o + 9] = sh;
+    for (let k = 0; k < 3; k++) { if (x[a + k] < mn[k]) mn[k] = x[a + k]; if (x[a + k] > mx[k]) mx[k] = x[a + k]; } }
+  gl.bindBuffer(gl.ARRAY_BUFFER, ob.vbo); gl.bufferSubData(gl.ARRAY_BUFFER, 0, d);
+  if (ob.ver !== c.ver) { ob.bbMin = mn.map(v => v - 0.02); ob.bbSize = mx.map((v, k) => v - mn[k] + 0.04); }
+}
+function scatter(ob) {
+  const len = ob.len * P.size, wid = ob.wid * P.size;
+  const n = Math.round(Math.min(30000, Math.max(40, P.coverage * ob.area / (len * wid * 0.7))));
+  const rnd = mulberry32(seed * 131 + ob.id), data = new Float32Array(n * 15), Pu = [0,0,0], Pv = [0,0,0], p = [0,0,0], nu = ob.nu;
+  for (let s = 0; s < n; s++) {
+    if (ob.cloth) { data.set([0.004 + 0.992 * rnd(), 0.004 + 0.992 * rnd(), 0,0,0, 0,0,0, rnd(), rnd(), rnd(), rnd(), 0,0,0], s * 15); continue; }
+    const r = rnd() * ob.area; let lo = 0, hi = ob.cdf.length - 1;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (ob.cdf[m] < r) lo = m + 1; else hi = m; }
+    const u = ((lo % nu) + rnd()) / nu, v = Math.min(Math.max((Math.floor(lo / nu) + rnd()) / ob.nv, 0.004), 0.996);
+    derivs(ob, u, v, Pu, Pv); ob.f(u, v, p);
+    data.set([u, v, Pu[0], Pu[1], Pu[2], Pv[0], Pv[1], Pv[2], rnd(), rnd(), rnd(), rnd(), p[0], p[1], p[2]], s * 15);
+  }
+  gl.bindVertexArray(ob.svao); gl.bindBuffer(gl.ARRAY_BUFFER, ob.svbo); gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+  [[0, 2, 0], [1, 3, 8], [2, 3, 20], [3, 4, 32], [4, 3, 48]].forEach(([loc, sz, off]) => {
+    gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, sz, gl.FLOAT, false, 60, off); gl.vertexAttribDivisor(loc, 9); });
+  gl.bindVertexArray(null);
+  ob.strokes = n;
+}
+
+// ───────────────────────────── render targets + baking ─────────────────────────────
+function tex(size, kind, mips) {
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  if (kind === 'f16') gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, size, size, 0, gl.RGBA, gl.HALF_FLOAT, null);
+  else if (kind === 'u10') gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB10_A2, size, size, 0, gl.RGBA, gl.UNSIGNED_INT_2_10_10_10_REV, null);
+  else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, size, size, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, mips ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  return t;
+}
+function setWrap(t, ob) { gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, ob.wrapU ? gl.REPEAT : gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, ob.wrapV ? gl.REPEAT : gl.CLAMP_TO_EDGE); }
+function fbo(texs) { const f = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+  texs.forEach((t, i) => gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, t, 0));
+  gl.drawBuffers(texs.map((_, i) => gl.COLOR_ATTACHMENT0 + i));
+  if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) fail('Could not create a render target on this GPU.');
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); return f; }
+const scratch = {};                                          // un-painted normal + position maps, shared by objects of one size
+function freeMaps(ob) { if (ob.fb) { gl.deleteTexture(ob.tN); gl.deleteTexture(ob.tC); gl.deleteTexture(ob.tP); gl.deleteFramebuffer(ob.fb); ob.fb = null; } }
+function allocMaps(ob) {
+  freeMaps(ob);
+  ob.size = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE), Math.max(128, Math.round(ob.tex * +P.quality / 64) * 64));
+  ob.tN = tex(ob.size, 'u10', true); ob.tC = tex(ob.size, 'u8', true); ob.tP = tex(ob.size, 'u10', false);
+  for (const t of [ob.tN, ob.tC, ob.tP]) setWrap(t, ob);
+  ob.fb = fbo([ob.tN, ob.tC, ob.tP]);
+  if (!scratch[ob.size]) { const n = tex(ob.size, 'f16', false), p = tex(ob.size, 'f16', false); scratch[ob.size] = { n, p, fb: fbo([n, p]) }; }
+}
+function setObjColor(p, ob) {
+  gl.uniform3fv(U(p, 'uC0'), ob.col[0]); gl.uniform3fv(U(p, 'uC1'), ob.col[1]); gl.uniform3fv(U(p, 'uC2'), ob.col[2]); gl.uniform3fv(U(p, 'uC3'), ob.c3);
+  gl.uniform3fv(U(p, 'uCenter'), ob.center); gl.uniform3fv(U(p, 'uAxis'), ob.axis); gl.uniform1f(U(p, 'uNoiseF'), ob.noiseF);
+  gl.uniform1f(U(p, 'uBandY'), ob.bandY); gl.uniform1i(U(p, 'uPat'), ob.pat); gl.uniform4fv(U(p, 'uPatP'), ob.patP);
+  gl.uniform3fv(U(p, 'uBBmin'), ob.bbMin); gl.uniform3fv(U(p, 'uBBsize'), ob.bbSize);
+  gl.uniform1f(U(p, 'uDyn'), ob.cloth ? 1 : 0); gl.uniform2f(U(p, 'uRest'), ob.cloth ? ob.cloth.W : 1, ob.cloth ? ob.cloth.H : 1);
+}
+function bake(ob) {
+  const sc = scratch[ob.size], S = ob.size;
+  gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND); gl.viewport(0, 0, S, S);
+  for (let i = 1; i < 3; i++) { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, null); }
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, null);
+  // true normals + positions → UV space
+  gl.bindFramebuffer(gl.FRAMEBUFFER, sc.fb);
+  gl.useProgram(pBase); gl.bindVertexArray(ob.vao); gl.drawElements(gl.TRIANGLES, ob.count, gl.UNSIGNED_INT, 0);
+  // un-painted starting point
+  gl.bindFramebuffer(gl.FRAMEBUFFER, ob.fb);
+  setWrap(sc.p, ob); gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, sc.p);
+  gl.activeTexture(gl.TEXTURE0); setWrap(sc.n, ob);
+  gl.useProgram(pFill); gl.uniform1i(U(pFill, 'uNrm'), 0); gl.uniform1i(U(pFill, 'uPos'), 1); setObjColor(pFill, ob);
+  gl.bindVertexArray(emptyVAO); gl.drawArrays(gl.TRIANGLES, 0, 3);
+  // strokes
+  gl.enable(gl.BLEND); gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  const p = pStroke; gl.useProgram(p); setObjColor(p, ob);
+  gl.uniform1i(U(p, 'uNrm'), 0); gl.uniform1i(U(p, 'uPos'), 1); gl.uniform1f(U(p, 'uTexel'), 1 / S); gl.uniform2f(U(p, 'uWrap'), ob.wrapU ? 1 : 0, ob.wrapV ? 1 : 0);
+  gl.uniformMatrix3fv(U(p, 'uRotT'), false, ob.body ? ob.body.R : I3);           // row-major R read as columns = its transpose
+  gl.uniform1f(U(p, 'uLen'), ob.len * P.size); gl.uniform1f(U(p, 'uWid'), ob.wid * P.size);
+  gl.uniform1f(U(p, 'uDiag'), P.diag); gl.uniform1f(U(p, 'uDiagAng'), P.diagAng * Math.PI / 180); gl.uniform1f(U(p, 'uJitter'), P.jitter);
+  gl.uniform1f(U(p, 'uVar'), P.colVar); gl.uniform1f(U(p, 'uSoft'), P.soft); gl.uniform1f(U(p, 'uDry'), P.dry); gl.uniform1f(U(p, 'uRelief'), P.relief);
+  gl.bindVertexArray(ob.svao); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, ob.strokes * 9);
+  gl.disable(gl.BLEND); gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.bindVertexArray(null);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, null); gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, ob.tN); gl.generateMipmap(gl.TEXTURE_2D);
+  gl.bindTexture(gl.TEXTURE_2D, ob.tC); gl.generateMipmap(gl.TEXTURE_2D);
+  ob.needBake = false; if (ob.body) (ob.bR || (ob.bR = new Float64Array(9))).set(ob.body.R);
+}
+function addPart(spec) {
+  const ob = Object.assign({ nu: 8, nv: 8, wrapU: false, wrapV: false, center: [0,0,0], axis: [0,0,0], noiseF: 1, spec: 0, bandY: -99, c3: [0,0,0],
+    pat: 0, patP: [0,0,0,0], tex: 384, body: null, cloth: null }, spec);
+  ob.id = freeIds.length ? freeIds.pop() : nextId++;
+  if (ob.cloth) buildClothMesh(ob); else buildMesh(ob);
+  allocMaps(ob); scatter(ob); ob.needBake = true; OBJ.push(ob); return ob;
+}
+function removePart(ob) {
+  freeMaps(ob); gl.deleteVertexArray(ob.vao); gl.deleteVertexArray(ob.svao); gl.deleteBuffer(ob.vbo); gl.deleteBuffer(ob.ibo); gl.deleteBuffer(ob.svbo);
+  freeIds.push(ob.id); OBJ.splice(OBJ.indexOf(ob), 1);
+}
+// Off-screen scene buffer (multisampled, object ID in alpha) for the finishing pass.
+let scene = null;
+function allocScene(w, h) {
+  if (scene) { gl.deleteFramebuffer(scene.ms); gl.deleteFramebuffer(scene.fb); gl.deleteRenderbuffer(scene.rc); gl.deleteRenderbuffer(scene.rd); gl.deleteTexture(scene.tex); }
+  const smp = Math.min(4, gl.getParameter(gl.MAX_SAMPLES));
+  const rc = gl.createRenderbuffer(); gl.bindRenderbuffer(gl.RENDERBUFFER, rc); gl.renderbufferStorageMultisample(gl.RENDERBUFFER, smp, gl.RGBA8, w, h);
+  const rd = gl.createRenderbuffer(); gl.bindRenderbuffer(gl.RENDERBUFFER, rd); gl.renderbufferStorageMultisample(gl.RENDERBUFFER, smp, gl.DEPTH_COMPONENT24, w, h);
+  const ms = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, ms);
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rc);
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, rd);
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  const fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  scene = { ms, fb, rc, rd, tex: t, w, h };
+}
+
+// ───────────────────────────── the room ─────────────────────────────
+function plane(origin, du, dv, hint, opt) {
+  return addPart(Object.assign({ hint, f(u, v, o) { for (let k = 0; k < 3; k++) o[k] = origin[k] + u * du[k] + v * dv[k]; } }, opt));
+}
+const wall = plane([-10, -0.3, WALL_Z], [20, 0, 0], [0, 5.6, 0], [0, 0, 1],
+  Object.assign({ tex: 1536, len: 0.6, wid: 0.2, ground: lin(C_TABLE[0]).map(v => v * 0.35) }, WALLS[P.wall] || WALLS['Blue-grey']));
+plane([-6, 0, WALL_Z], [12, 0, 0], [0, 0, TABLE_Z - WALL_Z], [0, 1, 0], { tex: 1536, len: 0.6, wid: 0.17, col: C_TABLE, noiseF: 0.9, spec: 0.05, ground: lin(C_TABLE[0]) });
+plane([-6, 0, TABLE_Z], [12, 0, 0], [0, -3.2, 0], [0, 0, 1],
+  { tex: 1024, len: 0.6, wid: 0.17, col: [[0.34,0.20,0.11],[0.42,0.27,0.13],[0.24,0.17,0.15]], noiseF: 0.9, spec: 0.02, ground: [0, 0, 0] });
+function setWall(name) { const w = WALLS[name]; if (!w) return; Object.assign(wall, { pat: 0, c3: [0,0,0], patP: [0,0,0,0] }, w); wall.needBake = true; if (P.wall !== name) setParam('wall', name); }
+
+// ───────────────────────────── putting things on the table ─────────────────────────────
+const rndS = mulberry32((Math.random() * 1e9) | 0), sayEl = document.getElementById('say');
+let sayT = 0, simT = 0, queue = [];
+function say(msg) { sayEl.textContent = msg; sayEl.style.opacity = 1; clearTimeout(sayT); sayT = setTimeout(() => sayEl.style.opacity = 0, 2600); }
+function spawn(type, x, z, o = {}) {
+  const T = CATALOG[type]; if (!T) return null;
+  if (T.cloth) {
+    if (PHY.cloths.length >= 3) { say('Three cloths at a time - sweep one off the table first.'); return null; }
+    const K = T.cloth, c = makeCloth({ W: K.W, H: K.H, cx: x, cz: z, y: o.y ?? 0.3, yaw: o.yaw ?? (rndS() - 0.5) * 0.4, crumple: K.crumple, seed: (rndS() * 1000) | 0 });
+    c.type = type; c.part = addPart({ cloth: c, tex: 1024, len: 0.32, wid: 0.11, col: K.col, noiseF: 1.3, spec: 0.03, pat: K.pat || 0, c3: K.c3 || [0,0,0],
+      patP: K.pat === 1 ? [c.W, c.H, K.patP[2], K.patP[3]] : (K.patP || [0,0,0,0]), ground: lin(C_TABLE[0]) });
+    return c;
+  }
+  if (PHY.bodies.length >= 46) { say('The table is full - take something away first.'); return null; }
+  const def = T.make(rndS);
+  let q = o.q;
+  if (!q) { q = qaxis(0, 1, 0, o.yaw ?? rndS() * TAU);
+    const tilt = def.lathe ? 0 : (def.lie && rndS() < def.lie) ? Math.PI / 2 : (rndS() - 0.5) * 0.8;
+    if (tilt) q = qmul(q, qaxis(0, 0, 1, tilt), [0, 0, 0, 0]); }
+  const b = makeBody(def, x, o.y ?? def.h0 + 0.9, z, q), c0 = def.parts[0].col;
+  b.type = type; b.pcol = lin([0, 1, 2].map(k => c0[0][k] * 0.6 + c0[1][k] * 0.4));
+  b.parts = def.parts.map(p => addPart(Object.assign({}, p, { body: b })));
+  return b;
+}
+function removeBody(b) { SND.gone(b); if (carry && carry.body === b) carry = null; b.parts.forEach(removePart); const i = PHY.bodies.indexOf(b); if (i >= 0) PHY.bodies.splice(i, 1); wakeAll(); }
+function removeCloth(c) { if (carry && carry.cloth === c) carry = null; removePart(c.part); const i = PHY.cloths.indexOf(c); if (i >= 0) PHY.cloths.splice(i, 1); wakeAll(); }
+function clearAll() { queue = []; while (PHY.bodies.length) removeBody(PHY.bodies[0]); while (PHY.cloths.length) removeCloth(PHY.cloths[0]); }
+function loadScene(name) {
+  const S = SCENES[name]; if (!S) return; clearAll(); setWall(S.wall);
+  let tc = 0.05, tv = 0, tf = 0; const hasCloth = S.items.some(it => CATALOG[it[0]].cloth);
+  for (const [type, x, z, o] of S.items) { const T = CATALOG[type], opt = typeof o === 'number' ? { drop: o } : (o || {});
+    if (T.cloth) queue.push({ t: simT + (tc += 0.05), f: () => spawn(type, x, z, opt) });
+    else if (T.group === 'Vessels') queue.push({ t: simT + (hasCloth ? 1.5 : 0.1) + (tv += 0.12), f: () => { const b = spawn(type, x, z, opt); if (b) b.pos[1] = b.def.h0 + 0.22; } });
+    else queue.push({ t: simT + (hasCloth ? 2.5 : 0.9) + (tf += 0.13), f: () => { const b = spawn(type, x + (rndS() - 0.5) * 0.06, z + (rndS() - 0.5) * 0.06, opt); if (b) b.pos[1] = b.def.h0 + (opt.drop || 0.75); } }); }
+  queue.sort((a, b) => a.t - b.t);
+}
+function bumpTable() { wakeAll(); SND.thump();
+  for (const b of PHY.bodies) { if (b.pinned) continue; b.vel[1] += 3 + rndS() * 1.5; b.vel[0] += (rndS() - 0.5) * 1.5; b.vel[2] += (rndS() - 0.5) * 1.5; b.omg[0] += (rndS() - 0.5) * 4; b.omg[2] += (rndS() - 0.5) * 4; }
+  for (const c of PHY.cloths) for (let i = 0; i < c.n; i++) if (c.w[i]) c.v[i * 3 + 1] += 2.2 + 0.8 * noise2(i * 0.37, 1.5);
+}
+(function buildPalette() {
+  const root = document.getElementById('pal'), groups = {};
+  for (const [type, T] of Object.entries(CATALOG)) {
+    if (!groups[T.group]) { const h = document.createElement('h2'); h.textContent = T.group; const d = document.createElement('div'); root.append(h, d); groups[T.group] = d; }
+    const b = document.createElement('button'), sw = T.sw[0], i = document.createElement('i');
+    i.style.background = `rgb(${sw.map(v => Math.round(v * 255)).join(',')})`; if (T.group === 'Vessels') i.style.borderRadius = '3px 3px 5px 5px'; if (T.cloth) i.style.borderRadius = '1px';
+    b.append(i, T.name); b.title = 'Click to drop on the table, or drag onto the table';
+    let st = null;
+    b.addEventListener('pointerdown', e => { if (e.button !== 0) return; e.preventDefault(); b.setPointerCapture(e.pointerId); st = { made: false }; });
+    b.addEventListener('pointermove', e => { if (!st) return;
+      if (!st.made && overCanvas(e) && !T.cloth) { const pt = planePoint(e.clientX, e.clientY, 0), o = spawn(type, pt[0], Math.max(WALL_Z + 0.3, pt[2])); st.made = true; if (!o) return;
+        o.pos[1] = 1.2 + o.def.h0; o.pp.set(o.pos); startCarry({ body: o, p: [o.pos[0], 0, o.pos[2]] }, e, 'move', 0); }   // held above the spot the cursor points at
+      if (st.made) moveCarry(e); });
+    const up = e => { if (!st) return;
+      if (!st.made) { const pt = overCanvas(e) ? planePoint(e.clientX, e.clientY, 0) : [(rndS() - 0.5) * 2.6, 0, 0.15 + (rndS() - 0.5) * 1.3];
+        spawn(type, Math.min(4.5, Math.max(-4.5, pt[0])), Math.min(1.6, Math.max(-1.2, pt[2])), T.cloth ? { y: 0.45 } : {}); }
+      else endCarry(); st = null; };
+    b.addEventListener('pointerup', up); b.addEventListener('pointercancel', up);
+    groups[T.group].appendChild(b);
+  }
+})();
+
+// ───────────────────────────── camera / hands ─────────────────────────────
+const cam = { az: 0.0, el: 0.3, dist: 6.6, target: [-0.05, 0.62, 0] }, FOVY = 0.6;
+function camEye() { const asp = canvas.clientWidth / Math.max(1, canvas.clientHeight), dist = cam.dist * Math.max(1, 1.45 / asp), ce = Math.cos(cam.el), T = cam.target;
+  return [T[0] + dist * ce * Math.sin(cam.az), T[1] + dist * Math.sin(cam.el), T[2] + dist * ce * Math.cos(cam.az)]; }
+function camBasis() { const e = camEye(), f = norm([cam.target[0] - e[0], cam.target[1] - e[1], cam.target[2] - e[2]]), r = norm([-f[2], 0, f[0]]);
+  return { e, f, r, u: [r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]] }; }
+function rayAt(cx, cy) { const R = canvas.getBoundingClientRect(), B = camBasis(), t = Math.tan(FOVY / 2), sx = ((cx - R.left) / R.width * 2 - 1) * t * R.width / R.height, sy = (1 - (cy - R.top) / R.height * 2) * t;
+  return [B.e, norm([B.f[0] + B.r[0] * sx + B.u[0] * sy, B.f[1] + B.r[1] * sx + B.u[1] * sy, B.f[2] + B.r[2] * sx + B.u[2] * sy])]; }
+function overCanvas(e) { const R = canvas.getBoundingClientRect(); return e.clientX >= R.left && e.clientX < R.right && e.clientY >= R.top && e.clientY < R.bottom; }
+function planePoint(cx, cy, y) { const [ro, rd] = rayAt(cx, cy); let t = rd[1] < -0.02 ? (y - ro[1]) / rd[1] : 16; t = Math.min(Math.max(t, 0.5), 16);
+  return [ro[0] + rd[0] * t, y, ro[2] + rd[2] * t]; }
+function pick(ro, rd) {
+  let best = null, bt = 1e9;
+  for (const b of PHY.bodies) { const ox = ro[0] - b.pos[0], oy = ro[1] - b.pos[1], oz = ro[2] - b.pos[2], bq = ox * rd[0] + oy * rd[1] + oz * rd[2], h = bq * bq - (ox * ox + oy * oy + oz * oz - b.boundR * b.boundR);
+    if (h < 0) continue; const t1 = -bq + Math.sqrt(h); let t = Math.max(0, -bq - Math.sqrt(h));
+    for (let i = 0; i < 96 && t < t1 && t < bt; i++) { const d = sdBody(b, ro[0] + rd[0] * t, ro[1] + rd[1] * t, ro[2] + rd[2] * t); if (d < 0.004) { bt = t; best = { body: b }; break; } t += Math.max(d * 0.9, 0.004); } }
+  for (const c of PHY.cloths) { const x = c.x; for (let i = 0, a = 0; i < c.n; i++, a += 3) { const ox = x[a] - ro[0], oy = x[a + 1] - ro[1], oz = x[a + 2] - ro[2], t = ox * rd[0] + oy * rd[1] + oz * rd[2];
+    if (t <= 0 || t > bt + 0.05) continue; const px = ox - rd[0] * t, py = oy - rd[1] * t, pz = oz - rd[2] * t; if (px * px + py * py + pz * pz < 0.0036 && t < bt) { bt = t; best = { cloth: c, i }; } } }
+  if (!best) return null;
+  let t = 0; for (let i = 0; i < 128 && t < bt; i++) { const d = sdWorld(ro[0] + rd[0] * t, ro[1] + rd[1] * t, ro[2] + rd[2] * t); if (d < 0.003) break; t += d; }
+  if (t < bt - 0.06) return null;                        // hidden behind the table or wall
+  best.p = [ro[0] + rd[0] * bt, ro[1] + rd[1] * bt, ro[2] + rd[2] * bt]; return best;
+}
+let carry = null, drag = null; const keys = {};
+function startCarry(hit, e, mode, lift) {
+  wakeAll(); canvas.classList.add('carry');
+  if (hit.body) { const b = hit.body; b.pinned = false; wakeBody(b); b.held = { t: Array.from(b.pos), q: Array.from(b.q) };
+    carry = { body: b, mode, planeY: hit.p[1], off: [b.pos[0] - hit.p[0], b.pos[1] - hit.p[1], b.pos[2] - hit.p[2]], lift: lift ?? 0.2, x: e.clientX, y: e.clientY, pin: false }; }
+  else { clothGrab(hit.cloth, hit.i, 1); carry = { cloth: hit.cloth, mode: 'move', planeY: hit.p[1], p0: hit.p, lift: 0.16, x: e.clientX, y: e.clientY, pin: false }; }
+  moveCarry(e);
+}
+function moveCarry(e) {
+  const c = carry; if (!c) return; const dx = e.clientX - c.x, dy = e.clientY - c.y; c.x = e.clientX; c.y = e.clientY; c.cx = e.clientX; c.cy = e.clientY;
+  if (c.mode === 'turn') { const B = camBasis(), H = c.body.held; turnHeld(H, 0, 1, 0, dx * 0.012); turnHeld(H, B.r[0], B.r[1], B.r[2], dy * 0.012); }
+  else if (e.shiftKey) c.lift = Math.min(3.5, Math.max(-0.5, c.lift - dy * 0.012));
+  aimCarry();
+}
+function aimCarry() {
+  const c = carry; if (!c || c.cx == null) return;
+  if (c.body) { const H = c.body.held; if (c.mode === 'turn') { H.t[1] = c.planeY + c.off[1] + c.lift; return; }
+    const p = planePoint(c.cx, c.cy, c.planeY);
+    H.t[0] = Math.min(5.7, Math.max(-5.7, p[0] + c.off[0])); H.t[1] = Math.max(-0.5, c.planeY + c.off[1] + c.lift); H.t[2] = Math.min(TABLE_Z + 0.8, Math.max(WALL_Z + 0.1, p[2] + c.off[2])); }
+  else { const p = planePoint(c.cx, c.cy, c.planeY), d = c.cloth.grab.d; d[0] = p[0] - c.p0[0]; d[1] = c.lift; d[2] = Math.max(WALL_Z + 0.05 - c.p0[2], p[2] - c.p0[2]); }
+}
+function turnHeld(H, ax, ay, az, ang) { if (ang) qnorm(qmul(qaxis(ax, ay, az, ang), H.q, H.q)); }
+function endCarry() {
+  const c = carry; if (!c) return; carry = null; canvas.classList.remove('carry');
+  if (c.body) { const b = c.body; b.held = null; if (c.pin) { b.pinned = true; b.vel.fill(0); b.omg.fill(0); setW(b); } else { const s = Math.hypot(b.vel[0], b.vel[1], b.vel[2]); if (s > 9) for (let k = 0; k < 3; k++) b.vel[k] *= 9 / s; } }
+  else clothRelease(c.cloth, c.pin);
+}
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+canvas.addEventListener('pointerdown', e => { canvas.setPointerCapture(e.pointerId);
+  const [ro, rd] = rayAt(e.clientX, e.clientY), hit = e.shiftKey ? null : pick(ro, rd);
+  if (hit && e.button === 2 && hit.body) startCarry(hit, e, 'turn', 0.12);
+  else if (hit && e.button === 0) startCarry(hit, e, 'move');
+  else drag = { x: e.clientX, y: e.clientY, light: e.shiftKey || e.button === 2 }; });
+canvas.addEventListener('pointermove', e => {
+  if (carry) return moveCarry(e);
+  if (!drag) return;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y; drag.x = e.clientX; drag.y = e.clientY;
+  if (drag.light) {
+    let az = P.lightAz + dx * 0.5; az = ((az + 180) % 360 + 360) % 360 - 180;
+    setParam('lightAz', Math.round(az)); setParam('lightEl', Math.round(Math.min(89, Math.max(5, P.lightEl - dy * 0.5))));
+    if (P.sway) { P.sway = false; EL.sway.inp.checked = false; }
+  } else { cam.az = Math.min(1.1, Math.max(-1.1, cam.az - dx * 0.006)); cam.el = Math.min(1.2, Math.max(0.03, cam.el + dy * 0.006)); }
+});
+const pup = () => { drag = null; endCarry(); };
+canvas.addEventListener('pointerup', pup); canvas.addEventListener('pointercancel', pup);
+canvas.addEventListener('wheel', e => { e.preventDefault();
+  if (carry) { carry.lift = Math.min(3.5, Math.max(-0.5, carry.lift - e.deltaY * 0.0022)); aimCarry(); }
+  else cam.dist = Math.min(14, Math.max(2.5, cam.dist * Math.exp(e.deltaY * 0.001))); }, { passive: false });
+window.addEventListener('keydown', e => { if (/INPUT|SELECT|TEXTAREA/.test(e.target.tagName) && e.target.type !== 'range' && e.target.type !== 'checkbox') return;
+  const k = e.key.toLowerCase(); keys[k] = true;
+  if (!carry) return;
+  if (k === 'p') { carry.pin = !carry.pin; say(carry.pin ? 'It will stay pinned where you let go.' : 'Not pinned.'); }
+  if (k === 'delete' || k === 'backspace' || k === 'x') { e.preventDefault(); const c = carry; canvas.classList.remove('carry'); if (c.body) removeBody(c.body); else removeCloth(c.cloth); } });
+window.addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
+function perspective(fovy, asp, n, f) { const t = 1 / Math.tan(fovy / 2); return [t / asp,0,0,0, 0,t,0,0, 0,0,(f + n) / (n - f),-1, 0,0,2 * f * n / (n - f),0]; }
+function lookAt(e, c) {
+  let zx = e[0]-c[0], zy = e[1]-c[1], zz = e[2]-c[2]; let l = Math.hypot(zx, zy, zz); zx /= l; zy /= l; zz /= l;
+  let xx = zz, xz = -zx; l = Math.hypot(xx, xz) || 1; xx /= l; xz /= l;
+  const yx = zy * xz, yy = zz * xx - zx * xz, yz = -zy * xx;
+  return [xx,yx,zx,0, 0,yy,zy,0, xz,yz,zz,0, -(xx*e[0]+xz*e[2]), -(yx*e[0]+yy*e[1]+yz*e[2]), -(zx*e[0]+zy*e[1]+zz*e[2]), 1];
+}
+function mul(a, b) { const o = new Array(16);
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) { let s = 0; for (let k = 0; k < 4; k++) s += a[k*4+r] * b[c*4+k]; o[c*4+r] = s; } return o; }
+
+// ───────────────────────────── sound: the instrument (audio thread) ─────────────────────────────
+// Nothing here is a recording. Every sound is computed from what the physics above reports, the way the real
+// thing makes it:
+//  · a collision is a force pulse. Its length comes from Hertz contact theory (soft fruit: milliseconds, a dull
+//    thud; glass on faience: a tenth of that, a bright click) and it shortens a little the harder the hit
+//  · the pulse drives the vibration modes of BOTH bodies - each prop is a bank of damped resonators whose
+//    frequencies, decay times and strike-position dependence follow from its shape and material - and the
+//    table top's own plate modes under it
+//  · rolling and scraping are the same thing done continuously: surface roughness swept past the contact point
+//    is a noise force whose bandwidth rises with speed, fed into the same resonators
+//  · cloth has no modes worth the name; it hisses and crackles - friction noise for sliding, sparse fibre
+//    ticks for crumpling
+//  · everything is then placed in front of the listener (level and arrival-time differences between the ears)
+//    and in a small room.
+// This function is self-contained on purpose: its source text is handed to an AudioWorklet.
+function SOUND_DSP() {
+  const TAU = 6.283185307179586, NBUS = 5, BLK = 128, AZ = [-0.96, -0.48, 0, 0.48, 0.96];
+  const PT = 512, PULSE = new Float32Array(PT + 2);      // Hertz: F(t) ∝ sin^{3/2}(πt/T); tabulated with unit area
+  { let s = 0; for (let i = 0; i <= PT; i++) { PULSE[i] = Math.pow(Math.sin(Math.PI * i / PT), 1.5); s += PULSE[i]; } s /= PT; for (let i = 0; i <= PT; i++) PULSE[i] /= s; }
+  let seed = 0x1F123BB5;
+  const rnd = () => { seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5; return (seed >>> 0) * 2.3283064365386963e-10; };
+  const busW = (az, lv, out) => { out.fill(0); let p = (az - AZ[0]) / (AZ[1] - AZ[0]); p = p < 0 ? 0 : p > NBUS - 1 ? NBUS - 1 : p;
+    const i = Math.min(NBUS - 2, p | 0), f = p - i; out[i] = lv * (1 - f); out[i + 1] = lv * f; };
+
+  class Engine {
+    constructor(sr) {
+      this.sr = sr; this.s = 0; this.tS = 0; this.tF = -1e9; this.vol = 0.8; this.room = 0.35;
+      this.RN = 1024; while (this.RN < sr * 0.17) this.RN <<= 1;
+      this.bodies = new Map(); this.cons = new Map(); this.cloths = new Map();
+      this.bus = []; for (let j = 0; j < NBUS; j++) this.bus.push(new Float32Array(BLK));
+      this.rev = new Float32Array(BLK); this.x = new Float64Array(BLK); this.xd = new Float64Array(BLK); this.xg = new Float64Array(BLK); this.o = new Float64Array(BLK);
+      this.wl = new Float64Array(BLK); this.wr = new Float64Array(BLK);
+      // ears: a source off to one side is louder in the near ear, and reaches the far ear later and duller
+      this.ear = AZ.map(a => { const b = Math.abs(a), ild = 7 * Math.sin(b);
+        return { side: Math.sign(a), gn: Math.pow(10, ild / 40), gf: Math.pow(10, -ild / 40), dl: Math.round(0.8 * 0.0875 / 343 * (b + Math.sin(b)) * sr),
+          ks: 1 - Math.exp(-TAU * (9000 - 6000 * Math.sin(b)) / sr), z: 0, buf: new Float32Array(256), w: 0 }; });
+      // room: a few early reflections, then a small feedback-delay network (8 lines, Householder mixing)
+      this.pre = new Float32Array(8192); this.pw = 0;
+      this.er = [[0.0067, 0.34, 0], [0.0093, 0.3, 1], [0.0131, 0.24, 0], [0.0179, 0.2, 1], [0.0227, 0.15, 0], [0.0263, 0.13, 1]].map(e => [Math.round(e[0] * sr), e[1], e[2]]);
+      this.fd = [11.3, 14.9, 18.7, 22.1, 26.9, 31.3, 35.9, 40.7].map((ms, i) => { const n = Math.round(ms * sr / 1000) | 1;
+        return { n, buf: new Float32Array(n), p: 0, g: Math.pow(10, -3 * n / (0.42 * sr)), z: 0, sl: [1, -1, 1, -1, 1, 1, -1, -1][i], sr_: [1, 1, -1, -1, 1, -1, 1, -1][i] }; });
+      this.kd = 1 - Math.exp(-TAU * 5200 / sr); this.erz = 0;
+      this.env = 0; this.kNoise = 1 - Math.exp(-TAU * 5000 / sr);
+    }
+
+    // ── a body: its modes, and the strip of force about to be applied to it ──
+    addBody(m) {
+      const sr = this.sr, M = m.modes, n0 = (M.length / 8) | 0, keep = []; for (let k = 0; k < n0; k++) if (M[k * 8] < 0.45 * sr && M[k * 8] > 15) keep.push(k);
+      const n = keep.length, b = { id: m.id, n, f: new Float64Array(n), d: new Float64Array(n), g: new Float64Array(n), gg: new Float64Array(n), kind: new Uint8Array(n),
+        pa: new Float64Array(n), pb: new Float64Array(n), pc: new Float64Array(n), a1: new Float64Array(n), a2: new Float64Array(n), gi: new Float64Array(n), ggi: new Float64Array(n),
+        y1: new Float64Array(n), y2: new Float64Array(n), acc: m.acc || 0, nin: m.nin == null ? 1 : m.nin, send: m.send == null ? 0.25 : m.send, ring: new Float32Array(this.RN), xEnd: 0, xp: 0, damp: 1,
+        w: new Float32Array(NBUS), wT: new Float32Array(NBUS), gr: 0, ga: 0, gNext: 1e30, bS: 0, bR: 0, bA: 0, bK: 1, live: false, quiet: 0, dying: false };
+      keep.forEach((k, i) => { const o = k * 8; b.f[i] = M[o]; b.d[i] = M[o + 1]; b.g[i] = M[o + 2]; b.gg[i] = M[o + 3]; b.kind[i] = M[o + 4]; b.pa[i] = M[o + 5]; b.pb[i] = M[o + 6]; b.pc[i] = M[o + 7]; });
+      busW(0, 1, b.wT); b.w.set(b.wT); this.coef(b); this.setPos(b, 0.6, 0.7, 0.4); this.bodies.set(m.id, b); return b;
+    }
+    coef(b) { const sr = this.sr; for (let k = 0; k < b.n; k++) { const r = Math.exp(-b.d[k] * b.damp / sr), th = TAU * b.f[k] / sr; b.a1[k] = 2 * r * Math.cos(th); b.a2[k] = r * r; b.ggi[k] = b.gg[k] * Math.sin(th); } }
+    // How strongly a blow at a given place drives each mode = the mode's shape there.
+    setPos(b, p0, p1, p2) {
+      const K = b.kind, A = b.pa, Bm = b.pb, C = b.pc, g = b.g, gi = b.gi;
+      for (let k = 0; k < b.n; k++) { let w = 1; const a = A[k];
+        switch (K[k]) {
+          case 0: { const s = Math.sin(k * 12.9898 + p0 * 78.233 + p2 * 37.719) * 43758.5453; w = 0.7 + 0.6 * (s - Math.floor(s)); break; }     // a lump: much the same anywhere
+          case 1: { const par = (Bm[k] / 10) | 0, m = Bm[k] % 10;                           // shell of a vessel: n lobes round the rim, most motion at the rim
+            w = (0.35 + 0.65 * Math.pow(p0, 1.3)) * (m ? Math.cos(m * 2.6 * p0) : 1) * (par === 0 ? Math.cos(a * (p2 - C[k])) : par === 1 ? Math.sin(a * (p2 - C[k])) : 0.8); break; }
+          case 2: { const par = (Bm[k] / 10) | 0, m = Bm[k] % 10;                           // disc: (n diameters, m circles)
+            w = (a > 0 ? Math.pow(p1, a) : 1) * (m ? 1 - (a > 0 ? 1.5 : 2.2) * p1 * p1 : 1) * (par === 0 ? Math.cos(a * (p2 - C[k])) : par === 1 ? Math.sin(a * (p2 - C[k])) : 0.8); break; }
+          case 3: w = 1.414 * Math.cos((a + 0.5) * Math.PI * p0 - 0.7853982); break;       // free bar: ends are antinodes
+          case 4: w = Math.sin(a * Math.PI * p0) * Math.sin(Bm[k] * Math.PI * p1); break;   // supported rectangular plate
+          case 5: w = 1.1 - 0.8 * p0; break;                                                 // the knock of the foot
+        }
+        gi[k] = g[k] * w; }
+    }
+    // Write one contact-force pulse into a body's strip. t, T in samples; amp = its impulse; rough = how gritty the contact is.
+    pulse(b, t, amp, T, rough, skew) {
+      if (T < 2.5) T = 2.5; const n0 = Math.ceil(t), N = Math.min(Math.ceil(t + T) - n0, this.RN - 256 - Math.max(0, n0 - this.s)), ring = b.ring, mask = this.RN - 1, kn = this.kNoise;
+      if (N <= 0) return; let z = 0; const sc = amp / T;
+      for (let i = 0; i < N; i++) { let u = (n0 + i - t) / T; if (u <= 0 || u >= 1) continue; if (skew !== 1) u = Math.pow(u, skew);
+        const q = u * PT, i0 = q | 0; let v = (PULSE[i0] + (PULSE[i0 + 1] - PULSE[i0]) * (q - i0)) * sc * (skew !== 1 ? skew * Math.pow(u, 1 - 1 / skew) : 1);
+        if (rough) { z += kn * (rnd() * 2 - 1 - z); v *= 1 + rough * 2.4 * z; }
+        ring[(n0 + i) & mask] += v; }
+      if (n0 + N > b.xEnd) b.xEnd = n0 + N; b.live = true;
+    }
+
+    msg(m) {
+      const sr = this.sr, B = this.bodies;
+      if (m.c === 'frame') {
+        const at = t => Math.max(this.s, this.s + (t - this.tS) * sr);
+        let a = m.bod; if (a) for (let i = 0; i < a.length; i += 7) { const b = B.get(a[i]); if (!b) continue;
+          busW(a[i + 1], a[i + 2], b.wT); if (Math.abs(a[i + 3] - b.damp) > 0.04 * b.damp) { b.damp = a[i + 3]; this.coef(b); }
+          b.gr = a[i + 4]; b.ga = a[i + 5]; b.send = a[i + 6]; if (b.gr > 0) b.live = true; }
+        a = m.imp; if (a) for (let i = 0; i < a.length; i += 12) { const b = B.get(a[i + 1]); if (!b) continue; const t = at(a[i]);
+          this.setPos(b, a[i + 6], a[i + 7], a[i + 8]); this.pulse(b, t, a[i + 2], a[i + 3] * sr, a[i + 4], a[i + 5]);
+          if (a[i + 9] > 0) { b.bS = t; b.bR = Math.max(b.bR, a[i + 9]); b.bA = Math.max(b.bA, a[i + 10]); b.bK = Math.exp(-1 / (a[i + 11] * sr)); b.live = true; } }
+        for (const c of this.cons.values()) c.hit = false;
+        a = m.con; if (a) for (let i = 0; i < a.length; i += 18) { let c = this.cons.get(a[i]);
+          if (!c) this.cons.set(a[i], c = { aR: 0, fR: 100, aS: 0, fS: 500, cR: 0, cFR: 100, cS: 0, cFS: 500, l1: 0, l2: 0, s1: 0, s2: 0, s3: 0, m: 0.5, ph: rnd() * TAU, wf: 0, wd: 0 });
+          c.hit = true; c.a = B.get(a[i + 1]); c.b = B.get(a[i + 2]); c.wb = a[i + 3]; c.c = B.get(a[i + 4]); c.aR = a[i + 5]; c.fR = a[i + 6]; c.aS = a[i + 7]; c.fS = a[i + 8]; c.wf = a[i + 9]; c.wd = a[i + 10];
+          if (a[i + 11] & 1 && c.a) this.setPos(c.a, a[i + 12], a[i + 13], a[i + 14]);
+          if (a[i + 11] & 2) { if (c.b) this.setPos(c.b, a[i + 15], a[i + 16], a[i + 17]); if (c.c) this.setPos(c.c, a[i + 15], a[i + 16], a[i + 17]); } }
+        for (const c of this.cons.values()) if (!c.hit) { c.aR = 0; c.aS = 0; }
+        for (const c of this.cloths.values()) c.hit = false;
+        a = m.cl; if (a) for (let i = 0; i < a.length; i += 10) { let c = this.cloths.get(a[i]);
+          if (!c) this.cloths.set(a[i], c = { sw: 0, swF: 900, ru: 0, ruF: 4200, cr: 0, crA: 0, pat: 0, cSw: 0, cRu: 0, cSwF: 900, cRuF: 4200, cPat: 0, w0: new Float32Array(NBUS), w1: new Float32Array(NBUS), t0: new Float32Array(NBUS), t1: new Float32Array(NBUS),
+            h: [0, 1].map(() => ({ sl: 0, sb: 0, rl: 0, rb: 0, e: 0.5, g: [[0, 0], [0, 0], [0, 0]], nx: 1e30, lf: 0, z: 0 })) });
+          c.hit = true; busW(a[i + 1] - a[i + 2], a[i + 3], c.t0); busW(a[i + 1] + a[i + 2], a[i + 3], c.t1);
+          c.sw = a[i + 4]; c.swF = a[i + 5]; c.ru = a[i + 6]; c.ruF = a[i + 7]; c.cr = a[i + 8]; c.crA = a[i + 9]; }
+        a = m.pat; if (a) for (let i = 0; i < a.length; i += 2) { const c = this.cloths.get(a[i]); if (c && a[i + 1] > c.pat) c.pat = a[i + 1]; }
+        for (const c of this.cloths.values()) if (!c.hit) { c.sw = 0; c.ru = 0; c.cr = 0; }
+        this.tF = this.s;
+      } else if (m.c === 'body') { if (!B.has(m.id)) this.addBody(m); }
+      else if (m.c === 'free') { const b = B.get(m.id); if (b) { b.dying = true; b.damp = Math.max(b.damp, 1) * (m.fast ? 40 : 6); b.gr = 0; b.bR = 0; this.coef(b); } }
+      else if (m.c === 'set') { if (m.vol != null) this.vol = m.vol; if (m.room != null) this.room = m.room; }
+      else if (m.c === 'reset') { B.clear(); this.cons.clear(); this.cloths.clear(); }
+    }
+
+    process(L, R, n, t0) {
+      const sr = this.sr, s0 = this.s, mask = this.RN - 1, bus = this.bus, rev = this.rev, x = this.x, xd = this.xd, xg = this.xg, o = this.o;
+      if (t0 != null) this.tS = t0;
+      for (let j = 0; j < NBUS; j++) bus[j].fill(0, 0, n); rev.fill(0, 0, n);
+      const stale = s0 - this.tF > 0.12 * sr, kb = 1 - Math.exp(-n / (0.012 * sr));        // physics paused or tab hidden: let go of everything continuous
+
+      // ── rolling and scraping: roughness noise, low-passed in proportion to speed, pushed into both bodies ──
+      for (const [key, c] of this.cons) {
+        if (stale) { c.aR = 0; c.aS = 0; }
+        c.cR += kb * (c.aR - c.cR); c.cS += kb * (c.aS - c.cS); c.cFR += kb * (c.fR - c.cFR); c.cFS += kb * (c.fS - c.cFS);
+        if (c.cR < 1e-6 && c.cS < 1e-6) { if (c.aR === 0 && c.aS === 0) this.cons.delete(key); continue; }
+        const A = c.a, Bb = c.b, C = c.c; if (!A && !Bb) continue;
+        const kR = 1 - Math.exp(-TAU * c.cFR / sr), qR = (1 - kR) * (1 - kR), nR = Math.sqrt(3 * (2 - kR) * (2 - kR) * (2 - kR) / (kR * (1 + qR))) * c.cR * 48000 / sr;
+        const kS = 1 - Math.exp(-TAU * c.cFS / sr), qS = (1 - kS) * (1 - kS), nS = Math.sqrt(3 * (2 - kS) * (2 - kS) * (2 - kS) / (kS * (1 + qS))) * c.cS * 48000 / sr;
+        const km = 1 - Math.exp(-TAU * 22 / sr), dph = TAU * c.wf / sr, ra = A ? A.ring : null, rb = Bb ? Bb.ring : null, rc = C ? C.ring : null, na = A ? A.nin : 0, wb = Bb ? c.wb * Bb.nin : 0, wc = C ? (1 - c.wb) * C.nin : 0;
+        let l1 = c.l1, l2 = c.l2, s1 = c.s1, s2 = c.s2, s3 = c.s3, mm = c.m, ph = c.ph; const kH = kS * 0.2;
+        for (let i = 0; i < n; i++) {
+          l1 += kR * (rnd() * 2 - 1 - l1); l2 += kR * (l1 - l2);
+          s1 += kS * (rnd() * 2 - 1 - s1); s2 += kS * (s1 - s2); s3 += kH * (s2 - s3); mm += km * (rnd() - mm); ph += dph;      // scraping is grit: a band, not a rumble
+          let st = 1 + 40 * (mm - 0.5); st = st < 0.15 ? 0.15 : st > 2.5 ? 2.5 : st;                         // scraping catches and lets go
+          const f = (l2 + 0.25 * (l1 - l2)) * nR * (1 + c.wd * Math.sin(ph)) + (s2 - s3) * nS * st, q = (s0 + i) & mask;
+          if (ra) ra[q] += f * na; if (rb) rb[q] -= f * wb; if (rc) rc[q] -= f * wc; }
+        c.l1 = l1; c.l2 = l2; c.s1 = s1; c.s2 = s2; c.s3 = s3; c.m = mm; c.ph = ph % TAU;
+        if (A) { A.xEnd = Math.max(A.xEnd, s0 + n); A.live = true; } if (Bb) { Bb.xEnd = Math.max(Bb.xEnd, s0 + n); Bb.live = true; } if (C) { C.xEnd = Math.max(C.xEnd, s0 + n); C.live = true; }
+      }
+
+      // ── the bodies ring ──
+      for (const [id, b] of this.bodies) {
+        if (!b.live) { if (b.dying) this.bodies.delete(id); continue; }
+        const nm = b.n; let grains = false, drive = false;
+        // the force on it over this block; what radiates follows its rate of change
+        if (b.xEnd > s0) { const ring = b.ring; let xp = b.xp; for (let i = 0; i < n; i++) { const q = (s0 + i) & mask, v = ring[q]; ring[q] = 0; xd[i] = v - xp; xp = v; } b.xp = xp; drive = true; }
+        else if (b.xp !== 0) { xd.fill(0, 0, n); xd[0] = -b.xp; b.xp = 0; drive = true; }
+        // crackle: dry skin, crust and wicker give in many tiny steps
+        let rate = stale ? 0 : b.gr, amp = b.ga;
+        if (b.bR > 0 && s0 + n > b.bS) { rate += b.bR; amp = Math.max(amp, b.bA); b.bR *= Math.pow(b.bK, n); if (b.bR < 2) { b.bR = 0; b.bA = 0; } }
+        if (rate > 0) { xg.fill(0, 0, n); const p = rate / sr; if (b.gNext > 1e29) b.gNext = -Math.log(1 - rnd()) / p;
+          while (b.gNext < n) { const i = b.gNext | 0, v = amp * (0.25 - Math.log(1 - rnd())) * (rnd() < 0.5 ? -1 : 1); xg[i] += v; if (i + 1 < n) xg[i + 1] -= 0.6 * v; b.gNext += 1 - Math.log(1 - rnd()) / p; grains = true; }
+          b.gNext -= n; } else b.gNext = 1e30;
+        if (drive && b.acc) { const ac = b.acc; for (let i = 0; i < n; i++) o[i] = ac * xd[i]; } else o.fill(0, 0, n);
+        let peak = 0; const a1 = b.a1, a2 = b.a2, gi = b.gi, ggi = b.ggi, Y1 = b.y1, Y2 = b.y2;
+        for (let k = 0; k < nm; k++) { let y1 = Y1[k], y2 = Y2[k]; const c1 = a1[k], c2 = a2[k], g = gi[k], gg = ggi[k];
+          if (drive && grains && gg !== 0) for (let i = 0; i < n; i++) { const y = c1 * y1 - c2 * y2 + g * xd[i] + gg * xg[i]; y2 = y1; y1 = y; o[i] += y; }
+          else if (drive) for (let i = 0; i < n; i++) { const y = c1 * y1 - c2 * y2 + g * xd[i]; y2 = y1; y1 = y; o[i] += y; }
+          else if (grains && gg !== 0) for (let i = 0; i < n; i++) { const y = c1 * y1 - c2 * y2 + gg * xg[i]; y2 = y1; y1 = y; o[i] += y; }
+          else { if (Math.abs(y1) + Math.abs(y2) < 1e-7) { Y1[k] = 0; Y2[k] = 0; continue; }
+            for (let i = 0; i < n; i++) { const y = c1 * y1 - c2 * y2; y2 = y1; y1 = y; o[i] += y; } }
+          Y1[k] = y1; Y2[k] = y2; const e = Math.abs(y1) + Math.abs(y2); if (e > peak) peak = e; }
+        if (!drive && rate === 0 && peak < 2e-6 && b.bR === 0) { if (++b.quiet > 3) { b.live = false; b.quiet = 0; Y1.fill(0); Y2.fill(0); } } else b.quiet = 0;
+        let tot = 0; const w = b.w, wT = b.wT;
+        for (let j = 0; j < NBUS; j++) { const g0 = w[j], g1 = wT[j]; if (g0 === 0 && g1 === 0) continue; const dg = (g1 - g0) / n, bj = bus[j]; let g = g0;
+          for (let i = 0; i < n; i++) { g += dg; bj[i] += o[i] * g; } w[j] = g1; tot += g1; }
+        const sg = b.send * tot; if (sg > 0) for (let i = 0; i < n; i++) rev[i] += o[i] * sg;
+      }
+
+      // ── cloth ──
+      for (const [key, c] of this.cloths) {
+        if (stale) { c.sw = 0; c.ru = 0; c.cr = 0; }
+        c.cSw += kb * (c.sw - c.cSw); c.cRu += kb * (c.ru - c.cRu); c.cSwF += kb * (c.swF - c.cSwF); c.cRuF += kb * (c.ruF - c.cRuF);
+        if (c.pat > c.cPat) c.cPat += 0.5 * (c.pat - c.cPat); c.pat = 0; c.cPat *= Math.exp(-n / (0.03 * sr));
+        if (c.cSw < 1e-6 && c.cRu < 1e-6 && c.cPat < 1e-6 && c.cr < 1) { if (!c.hit && c.sw === 0) this.cloths.delete(key); continue; }
+        const fs = 2 * Math.sin(Math.PI * Math.min(c.cSwF, sr / 7) / sr), fr = 2 * Math.sin(Math.PI * Math.min(c.cRuF, sr / 7) / sr), ke = 1 - Math.exp(-TAU * 140 / sr), eg = 0.8 / (0.2887 * Math.sqrt(ke / (2 - ke)));
+        const nsr = Math.sqrt(sr / 48000), aSw = (c.cSw + 0.5 * c.cPat) * nsr, aRu = (c.cRu + c.cPat) * nsr, pc = c.cr / sr * 0.5, gf = [2000, 3200, 4900].map(f => 2 * Math.sin(Math.PI * Math.min(f, sr / 7) / sr)), klf = 1 - Math.exp(-TAU * 2 / sr), kz = 1 - Math.exp(-TAU * 6500 / sr);
+        for (let hi = 0; hi < 2; hi++) { const H = c.h[hi], G = H.g; let sl = H.sl, sb = H.sb, rl = H.rl, rb = H.rb, e = H.e, lf = H.lf, z = H.z;
+          xg.fill(0, 0, n);                                                                // crumpling: single fibres letting go, at their exact instants
+          if (pc > 0) { if (H.nx > 1e29) H.nx = -Math.log(1 - rnd()) / pc;
+            while (H.nx < n) { xg[H.nx | 0] += c.crA * (0.2 - Math.log(1 - rnd())) * (rnd() < 0.5 ? -1 : 1); H.nx += 1 - Math.log(1 - rnd()) / pc; } H.nx -= n; } else H.nx = 1e30;
+          for (let i = 0; i < n; i++) { const wn = rnd() * 2 - 1;
+            sl += fs * sb; sb += fs * (wn - sl - 1.1 * sb);                                   // sliding: a broad band that rises with speed
+            e += ke * (rnd() - e); lf += klf * (rnd() - lf); let md = 1 + eg * (e - 0.5); md = md < 0 ? 0 : md > 2.4 ? 2.4 : md;
+            rl += fr * rb; rb += fr * ((rnd() * 2 - 1) * md - rl - 1.1 * rb);                 // rubbing: higher, and never steady
+            let sw = 1 + 80 * (lf - 0.5); if (sw < 0.3) sw = 0.3; let v = sb * aSw * sw + rb * aRu * 0.8;
+            if (xg[i] !== 0) { const k = (rnd() * 3) | 0; G[k][1] += xg[i] * gf[k]; }
+            for (let k = 0; k < 3; k++) { const gk = G[k], f = gf[k]; gk[0] += f * gk[1]; gk[1] += f * (-gk[0] - 0.3 * gk[1]); v += gk[1]; }
+            z += kz * (v - z); o[i] = z; }                                                   // woven fibre is soft at the very top
+          H.z = Math.abs(z) < 1e-20 ? 0 : z; H.sl = sl; H.sb = sb; H.rl = rl; H.rb = rb; H.e = e; H.lf = lf;
+          for (let k = 0; k < 3; k++) if (Math.abs(G[k][0]) + Math.abs(G[k][1]) < 1e-12) { G[k][0] = 0; G[k][1] = 0; }
+          const w = hi ? c.w1 : c.w0, wT = hi ? c.t1 : c.t0; let tot = 0;
+          for (let j = 0; j < NBUS; j++) { const g0 = w[j], g1 = wT[j]; if (g0 === 0 && g1 === 0) continue; const dg = (g1 - g0) / n, bj = bus[j]; let g = g0;
+            for (let i = 0; i < n; i++) { g += dg; bj[i] += o[i] * g; } w[j] = g1; tot += g1; }
+          const sg = 0.2 * tot; for (let i = 0; i < n; i++) rev[i] += o[i] * sg; }
+      }
+
+      // ── ears ──
+      const wl = this.wl, wr = this.wr; wl.fill(0, 0, n); wr.fill(0, 0, n);
+      for (let j = 0; j < NBUS; j++) { const E = this.ear[j], bj = bus[j];
+        if (E.side === 0) { for (let i = 0; i < n; i++) { wl[i] += bj[i]; wr[i] += bj[i]; } continue; }
+        const near = E.side < 0 ? wl : wr, far = E.side < 0 ? wr : wl, buf = E.buf, dl = E.dl, gn = E.gn, gf = E.gf, ks = E.ks; let z = E.z, w = E.w;
+        for (let i = 0; i < n; i++) { const v = bj[i]; near[i] += gn * v; buf[w] = v; const d = buf[(w - dl) & 255]; w = (w + 1) & 255; z += ks * (d - z); far[i] += gf * (0.4 * d + 0.6 * z); }
+        E.z = Math.abs(z) < 1e-20 ? 0 : z; E.w = w; }
+
+      // ── room ──
+      const pre = this.pre, fd = this.fd, er = this.er, kd = this.kd, rm = this.room; let pw = this.pw, erz = this.erz;
+      for (let i = 0; i < n; i++) { pre[pw] = rev[i];
+        let el = 0, er_ = 0; for (let k = 0; k < er.length; k++) { const v = pre[(pw - er[k][0]) & 8191] * er[k][1]; if (er[k][2]) er_ += v; else el += v; }
+        const xin = pre[(pw - er[1][0]) & 8191]; pw = (pw + 1) & 8191;
+        let sum = 0, ol = 0, or_ = 0;
+        for (let k = 0; k < 8; k++) { const l = fd[k], v = l.buf[l.p]; l.z += kd * (v - l.z); const f = l.z * l.g; l.f = f; sum += f; ol += v * l.sl; or_ += v * l.sr_; }
+        sum *= 0.25; for (let k = 0; k < 8; k++) { const l = fd[k]; l.buf[l.p] = l.f - sum + xin * (k & 1 ? -0.5 : 0.5); if (++l.p >= l.n) l.p = 0; }
+        wl[i] += rm * (1.5 * el + 0.62 * ol); wr[i] += rm * (1.5 * er_ + 0.62 * or_); }
+      this.pw = pw; for (let k = 0; k < 8; k++) if (Math.abs(fd[k].z) < 1e-20) fd[k].z = 0;
+
+      // ── out: gentle levelling of the loudest moments, and a soft ceiling ──
+      const vol = this.vol, ka = 1 - Math.exp(-1 / (0.0015 * sr)), kr = 1 - Math.exp(-1 / (0.18 * sr)); let env = this.env;
+      for (let i = 0; i < n; i++) { let l = wl[i] * vol, r = wr[i] * vol; const pk = Math.max(Math.abs(l), Math.abs(r));
+        env += (pk > env ? ka : kr) * (pk - env);
+        if (env > 0.18) { const g = (0.18 + (env - 0.18) * 0.25) / env; l *= g; r *= g; }
+        const al = Math.abs(l), ar = Math.abs(r);
+        if (al > 0.7) l = Math.sign(l) * (0.7 + 0.28 * Math.tanh((al - 0.7) / 0.28)); if (ar > 0.7) r = Math.sign(r) * (0.7 + 0.28 * Math.tanh((ar - 0.7) / 0.28));
+        L[i] = l; R[i] = r; }
+      this.env = env < 1e-20 ? 0 : env;
+      this.s = s0 + n; this.tS += n / sr;
+    }
+  }
+  if (typeof registerProcessor === 'function') registerProcessor('still-life', class extends AudioWorkletProcessor {
+    constructor() { super(); this.e = new Engine(sampleRate); this.port.onmessage = ev => this.e.msg(ev.data); }
+    process(inputs, outputs) { const out = outputs[0]; if (out && out[0]) this.e.process(out[0], out[1] || out[0], out[0].length, currentTime); return true; }
+  });
+  return Engine;
+}
+
+// ───────────────────────────── sound: what is hitting what (main thread) ─────────────────────────────
+// The solver is tapped where it resolves contacts (rigid ↔ rigid, rigid ↔ table, cloth ↔ everything). From those taps
+// come, sixty times a second: collisions (who, where on each body, closing speed, effective mass), the load and the
+// rolling / slipping speed of every lasting contact, and how much each cloth is sliding, rubbing and creasing.
+// Each prop is given an acoustic model here once, when it first appears: its modes worked out from its material and
+// size, and the stiffness and curvature that set how long a contact with it lasts.
+const SND = (() => {
+  const LU = 0.16, MU = 0.18, SDT = 1 / 60;            // metres per scene unit, kilograms per mass unit (an apple: r ≈ 4 cm, 180 g)
+  const VMIN = 0.35, VSOFT = 1.2, VCLOTH = 0.9, KJ = 0.45, KR = 0.00075, KS = 0.0008, KSW = 0.017, KRU = 0.055, KCR = 9, CLOTH_M = 0.15, REF = 6.8;
+  const S = { tap: false, clock: null, sink: null };
+  let ctx = null, node = null, eng = null, gen = 0, statGen = -1, sidN = 15, gsub = 0, subI = 0, aT = 0, simNow = 0, thump = false;
+  const pairs = new Map(), hits = [], later = [], rnd = mulberry32((Math.random() * 1e9) | 0);
+  const clamp = (x, a, b) => x < a ? a : x > b ? b : x;
+  const post = m => { if (S.sink) S.sink(m); else if (node) node.port.postMessage(m); else if (eng) eng.msg(m); };
+
+  // ── acoustic models ──
+  // A mode is [frequency Hz, decay rate 1/s, gain, crackle gain, shape kind, a, b, c] (see setPos in the instrument).
+  const Gn = n => n * (n * n - 1) / Math.sqrt(n * n + 1);       // Rayleigh: bending modes of a ring go as n(n²-1)/√(n²+1)
+  const lump = (M, f, Q, g, gg, kind) => M.push(f, Math.PI * f / Q, g, gg || 0, kind || 0, 0, 0, 0);
+  // Thin shells of revolution - glasses, bowls, jars, plates. The series starts at the n = 2 mode (the rim going
+  // oval), stretched by exponent p (a real goblet runs 1 : 2.3 : 4.2 : 6.6, a little under a bare ring). Decay
+  // follows the material's loss factor η: rate = π f η. Nothing hand-made is perfectly round, so in the glassier
+  // things each mode is a pair a fraction of a percent apart - which is why they shimmer as they ring.
+  function shell(M, o) {
+    const kind = o.disc ? 2 : 1, f2 = o.f2 * (0.96 + 0.08 * rnd()), eF = o.etaF || 9000;
+    for (let n = 2; n <= o.nMax; n++) {
+      const f = f2 * Math.pow(Gn(n) / Gn(2), o.p) * (1 + 0.016 * (rnd() - 0.5)); if (f > 16000) break;
+      const g = o.g * Math.pow(f / f2, -0.3), d = Math.PI * f * o.eta * (1 + f / eF), ph = rnd() * Math.PI;
+      if (o.split) { const sp = o.split * (0.4 + 1.2 * rnd());
+        M.push(f * (1 - sp / 2), d * (0.85 + 0.3 * rnd()), g, 0, kind, n, 0, ph, f * (1 + sp / 2), d * (0.85 + 0.3 * rnd()), g, 0, kind, n, 10, ph); }
+      else M.push(f, d * (0.85 + 0.3 * rnd()), g, 0, kind, n, 20, ph); }
+    for (const [n, m, ratio, gk] of o.more || []) { const f = f2 * ratio * (1 + 0.02 * (rnd() - 0.5)); M.push(f, Math.PI * f * o.eta * (1 + f / eF) * (1 + 0.3 * rnd()), o.g * gk, 0, kind, n, 20 + m, rnd() * Math.PI); }
+    if (o.knock) M.push(o.knock[0] * (0.9 + 0.2 * rnd()), Math.PI * o.knock[0] / o.knock[1], o.knock[2], 0, 5, 0, 0, 0);     // the foot meeting whatever it stands on
+    if (o.air) lump(M, o.air[0], o.air[1], o.air[2]);                                                                           // the air inside (Helmholtz)
+  }
+  const CER = { rl: 4e-4, rg: 1, sl: 1.2e-4, sg: 1, rub: 0.6, bounce: 0.25, mf: 0.2 };
+  const VESSEL = {
+    glass:     { lv: 3.5, mf: 0.12, f2: 1150, p: 0.87, nMax: 6, eta: 0.0011, split: 0.004, g: 0.5, more: [[2, 1, 2.63, 0.4], [3, 1, 4.1, 0.3]], knock: [650, 3, 0.25],
+                 c: { E: 6.5e10, R: 0.006, ro: 0.03 }, rest: 0.35, acc: 5, rl: 3e-4, sl: 1e-4, sg: 0.8, rub: 0.4, bounce: 0.3 },
+    compotier: { lv: 1.6, mf: 0.12, f2: 620, p: 0.9, nMax: 6, eta: 0.006, split: 0.009, g: 0.55, more: [[0, 1, 1.52, 0.5], [2, 1, 3.3, 0.3]], knock: [330, 3, 0.4], c: { E: 4e10, R: 0.008, ro: 0.06 }, rest: 0.9, acc: 5 },
+    bowl:      { lv: 2.0, mf: 0.15, f2: 780, p: 0.9, nMax: 6, eta: 0.006, split: 0.008, g: 0.55, more: [[2, 1, 2.9, 0.3]], knock: [420, 3, 0.4], c: { E: 4e10, R: 0.01, ro: 0.06 }, rest: 1.2, acc: 5 },
+    plate:     { lv: 3.8, mf: 0.15, disc: 1, f2: 400, p: 0.85, nMax: 6, eta: 0.007, split: 0.008, g: 0.5, more: [[0, 1, 1.73, 0.6], [1, 1, 3.91, 0.4], [2, 1, 6.71, 0.3]], knock: [520, 3, 0.4], c: { E: 4e10, R: 0.005, ro: 0.06 }, rest: 4, acc: 6 },
+    greenJar:  { lv: 0.47, f2: 470, p: 0.9, nMax: 5, eta: 0.012, g: 0.6, more: [[2, 1, 2.4, 0.5], [3, 1, 4.3, 0.3]], knock: [240, 3, 0.6], air: [330, 8, 0.25], c: { E: 2.5e10, R: 0.02, ro: 0.08 }, rest: 0.8, acc: 4 },
+    gingerJar: { lv: 0.72, f2: 560, p: 0.9, nMax: 5, eta: 0.008, split: 0.006, g: 0.6, more: [[2, 1, 2.5, 0.5], [3, 1, 4.5, 0.3]], knock: [260, 3, 0.6], c: { E: 4e10, R: 0.02, ro: 0.1 }, rest: 0.8, acc: 4 },
+    jug:       { lv: 0.6, f2: 850, p: 0.9, nMax: 5, eta: 0.007, g: 0.55, more: [[2, 1, 2.2, 0.5]], knock: [290, 3, 0.6], air: [185, 10, 0.3], c: { E: 4.5e10, R: 0.02, ro: 0.15 }, rest: 0.8, acc: 4, rub: 0.9 },
+    kettle:    { lv: 0.72, mf: 0.15, f2: 205, p: 1, nMax: 8, eta: 0.02, etaF: 4000, g: 0.5, more: [[2, 1, 3.1, 0.4], [3, 1, 6.2, 0.3]], knock: [230, 3, 0.5], c: { E: 3e10, R: 0.012, ro: 0.05 }, rest: 0.7, acc: 4, rub: 0.5 },
+    bottle:    { lv: 1.15, mf: 0.3, f2: 1750, p: 0.9, nMax: 4, eta: 0.003, split: 0.005, g: 0.5, more: [[2, 1, 1.29, 0.7], [2, 2, 1.76, 0.5], [3, 1, 3.03, 0.4]], knock: [380, 3, 0.5], air: [108, 12, 0.2],
+                 c: { E: 6.5e10, R: 0.012, ro: 0.03 }, rest: 0.8, acc: 5, rl: 3e-4, sl: 1e-4, sg: 0.8, rub: 0.4 },
+    flask:     { lv: 1.4, mf: 1, f2: 900, p: 0.9, nMax: 4, eta: 0.022, g: 0.45, more: [[2, 1, 2.4, 0.4]], knock: [260, 2.5, 0.6], air: [125, 9, 0.2], straw: 1,
+                 c: { E: 5e7, R: 0.04, ro: 0.6, sk: 0.8 }, c2: { E: 6.5e10, R: 0.01, ro: 0.03 }, rest: 0.6, acc: 2, rl: 2e-3, sl: 5e-4, sg: 1.2, rub: 1.8, grain: { hit: [500, 0.016, 0.04], slide: 400 } },
+  };
+  // Fruit: the acoustic firmness test used on apples and melons runs the other way here - stiffness index
+  // S = f² m^(2/3) is fixed per kind, so the pitch of the thud follows from the weight. The flesh is lossy (low Q).
+  const FRUIT = {
+    apple:  { S: 2.4e7, Q: 9,   E: 1.0e7, R: 0.036, ro: 0.05, g: 22, bounce: 0.3, rub: 0.5 },
+    pear:   { S: 1.5e7, Q: 6,   E: 6e6,   R: 0.03,  ro: 0.05, g: 14, bounce: 0.25, rub: 0.5 },
+    orange: { S: 6.5e6, Q: 3.2, E: 2.5e6, R: 0.036, ro: 0.1,  g: 13, bounce: 0.3, rub: 0.8, wob: 0.3 },
+    lemon:  { S: 1.1e7, Q: 4,   E: 4e6,   R: 0.022, ro: 0.1,  g: 22, bounce: 0.3, rub: 0.8 },
+    peach:  { S: 5e6,   Q: 2.6, E: 2e6,   R: 0.034, ro: 0.12, g: 16, bounce: 0.2, rub: 0.9, wob: 0.3 },
+    melon:  { S: 5.5e6, Q: 11,  E: 1.5e7, R: 0.07,  ro: 0.08, g: 1.9, bounce: 0.25, rub: 0.8, wob: 0.25 },
+    onion:  { S: 1.7e7, Q: 5,   E: 8e6,   R: 0.03,  ro: 0.45, g: 19, bounce: 0.25, rub: 1.6, skin: 1 },
+  };
+  const KIND = { redApple: 'apple', yelApple: 'apple', grnApple: 'apple', grnPear: 'pear' };
+  function acoustics(b) {
+    const M = [], type = KIND[b.type] || b.type, F = FRUIT[type], V = VESSEL[type];
+    let o;
+    if (F) { const f1 = Math.sqrt(F.S * (0.85 + 0.3 * rnd()) / Math.pow(b.def.mass * MU * 1000, 2 / 3));
+      lump(M, f1, F.Q, F.g); lump(M, f1 * 1.52, F.Q * 0.8, 0.5 * F.g); lump(M, f1 * 2.07, F.Q * 0.6, 0.25 * F.g);
+      o = { c: { E: F.E, R: F.R, ro: F.ro, sk: 0.65 }, nin: 0.08, rest: 0, acc: 1, rl: 1e-3, rg: 0.6, sl: 4e-4, sg: 0.3, rub: F.rub, bounce: F.bounce, wob: F.wob || 0, geo: 0 };
+      if (F.skin) { lump(M, 3400, 2.2, 0.02, 0.5); lump(M, 5600, 2.5, 0.01, 0.5); lump(M, 7900, 2.5, 0, 0.35); o.grain = { hit: [700, 0.012, 0.03], slide: 500 }; } }
+    else if (V) { shell(M, V); o = Object.assign({ geo: 1 }, CER, V); if (V.straw) { lump(M, 1300, 2.5, 0, 0.5); lump(M, 2600, 3, 0, 0.5); lump(M, 4300, 3, 0, 0.4); } }
+    else if (type === 'egg') { const f = 3300 * (0.9 + 0.2 * rnd());              // a thin stiff shell full of liquid: high, and dead within milliseconds
+      lump(M, f, 16, 5); lump(M, f * 1.63, 13, 3.5); lump(M, f * 2.4, 10, 2); lump(M, 900, 3, 3);
+      o = { c: { E: 4e9, R: 0.02, ro: 0.06 }, mf: 0.5, rest: 0, acc: 3, rl: 4e-4, rg: 0.5, sl: 3e-4, sg: 0.5, rub: 0.5, bounce: 0, geo: 0 }; }
+    else if (type === 'bread') {                                                 // soft crumb (no ring at all) under a brittle crust
+      lump(M, 170, 1.4, 4.5); lump(M, 420, 1.8, 2.2); lump(M, 1900, 2.2, 0.6, 0.6); lump(M, 3200, 2.5, 0.35, 0.6); lump(M, 5100, 2.5, 0.18, 0.4);
+      o = { c: { E: 3e6, R: 0.03, ro: 0.5, sk: 0.6 }, rest: 0, acc: 0.5, rl: 1.5e-3, rg: 0.5, sl: 5e-4, sg: 0.8, rub: 1.5, bounce: 0.15, geo: 0, grain: { hit: [500, 0.01, 0.03], slide: 400 } }; }
+    else if (type === 'knife') { const f1 = 300 * (0.96 + 0.08 * rnd());         // a free steel bar: 1 : 2.76 : 5.40 : 8.93 …, the low ones deadened by the handle
+      [1, 2.757, 5.404, 8.933, 13.34, 18.64, 24.81, 31.87].forEach((r, k) => { const f = f1 * r * (1 + 0.01 * (rnd() - 0.5)); M.push(f, Math.PI * f * (0.004 + 0.012 / (k + 1)), 2.2, 0, 3, k + 1, 0, 0); });
+      o = { c: { E: 1.5e11, R: 0.004, ro: 0.04 }, c2: { E: 4e9, R: 0.012, ro: 0.1 }, mf: 0.3, rest: 4, acc: 4, rl: 5e-4, rg: 0.8, sl: 8e-5, sg: 1.2, rub: 0.5, bounce: 0.35, geo: 2 }; }
+    else {                                                                        // basket: woven cane - all creak and crunch, nothing sustained
+      [230, 390, 640, 1000, 1550, 2300, 3300, 4700, 6500].forEach((f, k) => lump(M, f * (0.93 + 0.14 * rnd()), 3 + 0.4 * (k % 4), 0.95 * Math.pow(f / 230, -0.4), 0.5 * Math.pow(f / 1000, 0.8)));
+      o = { c: { E: 2.5e7, R: 0.03, ro: 0.8, sk: 0.8 }, nin: 0.4, rest: 0.5, acc: 0.5, rl: 2e-3, rg: 0.8, sl: 5e-4, sg: 1.3, rub: 2.2, bounce: 0.3, geo: 1, grain: { hit: [900, 0.016, 0.05], slide: 350, load: 900 } }; }
+    b.rub = o.rub == null ? 1 : o.rub;
+    if (o.lv) for (let k = 2; k < M.length; k += 8) M[k] *= o.lv;
+    return Object.assign(o, { id: b.sid || (b.sid = ++sidN), modes: M, gen: -1, wob: o.wob || 0, mov: true, sp: 0, m: new Float64Array(5), pv: [0, 0, 0], damp: 1, tt: 0, tc: 0, nb: 0, N: 0, N0: 0, mv: 0, hit: 0, az: 0, lv: 1, sd: 0.25 });
+  }
+  // The table top: a board held round its edges - f(m,n) ∝ (m/a)² + (n/b)² - so where on it something lands matters.
+  // The same board is set up at seven places along its length so that a knock is heard from where it happened.
+  function statics() {
+    const T = [], a = 12 * LU, c = (TABLE_Z - WALL_Z) * LU;
+    for (let n = 1; n <= 5; n++) for (let m = 1; m <= Math.max(1, 9 - 2 * n); m++) { const f = 30 * (m * m / (a * a) + n * n / (c * c)); T.push(f, Math.PI * f * 0.09 * (1 + f / 2500), 0.45 * Math.pow(f / 116, -0.35), 0, 4, m, n, 0); }
+    lump(T, 68, 5, 0.05); lump(T, 92, 6, 0.06);                                                      // the whole table giving on its legs
+    for (let k = 1; k <= 7; k++) post({ c: 'body', id: k, modes: T, acc: 1.5, nin: 0.4 });
+    const W = []; [[110, 3, 0.8], [190, 4, 0.7], [310, 4, 0.5], [520, 3, 0.3], [900, 2.5, 0.15]].forEach(m => lump(W, m[0], m[1], m[2]));
+    post({ c: 'body', id: 8, modes: W, acc: 1 });                                                  // the plastered wall
+    const Fl = []; [[80, 5, 0.9], [130, 6, 0.8], [205, 5, 0.7], [330, 5, 0.5], [540, 4, 0.35], [860, 3.5, 0.2], [1400, 3, 0.1]].forEach(m => lump(Fl, m[0], m[1], m[2]));
+    post({ c: 'body', id: 9, modes: Fl, acc: 1 });                                                 // the floor, for whatever rolls off
+  }
+  const C_TABLE_S = { E: 2.5e9, R: 0, ro: 0.22, sk: 0.8 }, C_WALL = { E: 3e9, R: 0, ro: 0.4, sk: 0.75 }, C_FLOOR = { E: 1.5e9, R: 0, ro: 0.3, sk: 0.8 };
+
+  // Where on a body a world point lies, in the terms its mode shapes use.
+  const _w = [0, 0, 0];
+  function where(b, x, y, z) {
+    const R = b.R, dx = x - b.pos[0], dy = y - b.pos[1], dz = z - b.pos[2], lx = R[0] * dx + R[3] * dy + R[6] * dz, ly = R[1] * dx + R[4] * dy + R[7] * dz, lz = R[2] * dx + R[5] * dy + R[8] * dz, g = b.snd.geo;
+    if (g === 1 && b.lathe) { const L = b.lathe; _w[0] = clamp((ly - L.ymin) / (L.ymax - L.ymin), 0, 1); _w[1] = clamp(Math.hypot(lx, lz) / L.rmax, 0, 1); _w[2] = Math.atan2(lz, lx); }
+    else if (g === 2) { _w[0] = clamp((lx + 0.62) / 1.24, 0, 1); _w[1] = 0; _w[2] = 0; }
+    else { _w[0] = ly / b.boundR; _w[1] = 0.5; _w[2] = Math.atan2(lz, lx); }
+    return _w;
+  }
+  const propsAt = (sd, p0) => sd.c2 && (sd.geo === 2 ? p0 < 0.34 : p0 > 0.62) ? sd.c2 : sd.c;      // knife handle / the flask's bare neck
+
+  // ── taps from the solver ──
+  function pairOf(A, B) {
+    const ka = A.sid || (A.sid = ++sidN), kb = B ? (B.sid || (B.sid = ++sidN)) : 0, key = ka < kb ? ka * 1048576 + kb : kb * 1048576 + ka;
+    let p = pairs.get(key);
+    if (!p) pairs.set(key, p = { key, a: A, b: B, sub: -9, v: 0, pv: 0, env: 0, tHit: -9, tSoft: -9, hs: -9, n: 0, s: 0, x: 0, y: 0, z: 0, nx: 0, ny: 0, nz: 0, cloth: 0, cl: null });
+    return p;
+  }
+  // A new collision is one that was not there a substep ago, or closes much faster than it did; while one rings on,
+  // only a harder one counts again (so a plate settling flat is one clack and a few lesser ones, not a buzz).
+  // A heavy thing standing on cloth can go on hopping by a fraction of a millimetre in the solver long after it looks
+  // still: faint touches between things that are not going anywhere are let through once, then not again until they stop.
+  const going = b => b && b.snd && b.snd.mov;
+  function closing(p, v, j, x, y, z, nx, ny, nz, cloth) {
+    if (p.sub !== gsub) { p.pv = p.sub === gsub - 1 ? p.v : 0; p.v = 0; p.sub = gsub; }
+    if (v > p.v) p.v = v;
+    if (v > VMIN && p.hs !== gsub && v > 2.5 * p.pv + (p.pv > 0 ? 0.3 : 0)) { const t = simNow + subI * SDT / PHY.sub;
+      if (v < VSOFT && !going(p.a) && !going(p.b)) { const dt = t - p.tSoft; p.tSoft = t; if (dt < 0.8) return; }
+      if (v > p.env * Math.exp(-(t - p.tHit) / 0.035)) { p.env = v; p.tHit = t; p.hs = gsub; hits.push({ p, s: subI, v, j, x, y, z, nx, ny, nz, cloth }); } }
+  }
+  // The solver's contact velocities chatter from substep to substep even when things are at rest (invisibly - but it
+  // would be heard), so a collision must also show in the bodies' velocities averaged over the last few milliseconds.
+  const drift = (b, x, y, z, nx, ny, nz) => { const s = b.sv; if (!s) return 0; const rx = x - b.pos[0], ry = y - b.pos[1], rz = z - b.pos[2];
+    return (s[0] + s[4] * rz - s[5] * ry) * nx + (s[1] + s[5] * rx - s[3] * rz) * ny + (s[2] + s[3] * ry - s[4] * rx) * nz; };
+  S.contact = (A, B, v, j, n, s, o) => {       // from contactBatch: closing speed, impulse, Σ load, Σ load·slip, offset of the hardest-hit sphere
+    const p = pairOf(A, B), nx = bt[o + 5], ny = bt[o + 6], nz = bt[o + 7], rs = bt[o + 4], x = A.pos[0] + bt[o] - nx * rs, y = A.pos[1] + bt[o + 1] - ny * rs, z = A.pos[2] + bt[o + 2] - nz * rs;
+    if (v > VMIN) { const vs = (B ? drift(B, x, y, z, nx, ny, nz) : 0) - drift(A, x, y, z, nx, ny, nz); if (vs < v) { j *= Math.max(0, vs) / v; v = vs; } if (p.cloth && v < VCLOTH) v = 0; }
+    closing(p, v, j, x, y, z, nx, ny, nz, false);
+    if (n > 0) { const sg = A === p.a ? 1 : -1; p.n += n; p.s += s; p.x += n * x; p.y += n * y; p.z += n * z; p.nx += sg * n * nx; p.ny += sg * n * ny; p.nz += sg * n * nz; }
+  };
+  S.substep = () => {                          // bodies borne by cloth that lies on the table: the table is still what they land on, softened
+    for (const b of PHY.bodies) { if (b.cN > 0) { const p = pairOf(b, null); p.cloth = 4; p.cl = b.cC;
+        let v = Math.min(b.cV, -drift(b, b.cX, 0, b.cZ, 0, 1, 0)); if (v < VCLOTH) v = 0;
+        closing(p, v, b.w > 0 ? v / b.w : 0, b.cX, 0, b.cZ, 0, 1, 0, true);
+        p.n += b.cN; p.x += b.cN * b.cX; p.z += b.cN * b.cZ; p.ny += b.cN; }
+      b.cN = 0; b.cV = 0;
+      const s = b.sv || (b.sv = new Float64Array(6)), u = b.vel, w = b.omg;
+      if (b.w === 0) s.fill(0); else { s[0] += 0.22 * (u[0] - s[0]); s[1] += 0.22 * (u[1] - s[1]); s[2] += 0.22 * (u[2] - s[2]); s[3] += 0.22 * (w[0] - s[3]); s[4] += 0.22 * (w[1] - s[4]); s[5] += 0.22 * (w[2] - s[5]); } }
+    gsub++; subI++;
+  };
+
+  // ── a collision becomes two force pulses ──
+  // Hertz: two elastic bodies meeting at speed v stay in contact for  T = 2.87 (m² / (R E*² v))^(1/5)  with m the
+  // effective mass, R the combined radius of curvature at the contact and E* the combined stiffness. The softer and
+  // heavier, the longer - and a longer pulse cannot excite high modes. This one line is most of why an apple on a
+  // table says "thup" and a knife on a plate says "tink".
+  function emit(imp, t, id, amp, tau, ro, sk, p0, p1, p2, sd) {
+    let br = 0, ba = 0, bT = 0; if (sd && sd.grain && sd.grain.hit) { const h = sd.grain.hit; br = h[0] * Math.min(1.6, Math.sqrt(amp / 0.25)); ba = h[1] * Math.pow(amp, 0.6); bT = h[2]; }
+    imp.push(t, id, amp, tau, ro, sk, p0, p1, p2, br, ba, bT);
+  }
+  function tableHit(imp, t, x, z, amp, tau, ro, sk) {
+    const u = clamp((x + 6) / 12, 0.04, 0.96), v = clamp((z - WALL_Z) / (TABLE_Z - WALL_Z), 0.06, 0.94), zf = clamp((x + 4.5) / 1.5, 0, 6), i = Math.min(5, zf | 0), f = zf - i;
+    if (f < 0.999) emit(imp, t, 1 + i, amp * (1 - f), tau, ro, sk, u, v, 0); if (f > 0.001) emit(imp, t, 2 + i, amp * f, tau, ro, sk, u, v, 0);
+  }
+  function strike(imp, pat, t, h) {
+    const p = h.p, A = p.a, B = p.b, sa = A.snd, sb = B ? B.snd : null; if (!sa || (B && !sb)) return;
+    const v = h.v * LU, m = Math.max(0.002, h.j / h.v * MU), wa = where(A, h.x, h.y, h.z), a0 = wa[0], a1 = wa[1], a2 = wa[2], ca = propsAt(sa, a0);
+    let cb, b0 = 0, b1 = 0, b2 = 0, wall = false;
+    if (B) { const wb = where(B, h.x, h.y, h.z); b0 = wb[0]; b1 = wb[1]; b2 = wb[2]; cb = propsAt(sb, b0); }
+    else { wall = Math.abs(h.nz) > 0.7 && h.z < WALL_Z + 0.2; cb = wall ? C_WALL : C_TABLE_S; }
+    const Es = 1 / (1 / ca.E + 1 / cb.E), Rs = cb.R ? ca.R * cb.R / (ca.R + cb.R) : ca.R;
+    const mc = m * Math.min(sa.mf || 1, sb ? sb.mf || 1 : 1);        // thin shells and blades meet things with only part of their mass at first
+    let tau = 2.87 * Math.pow(mc * mc / (Rs * Es * Es * v), 0.2), amp = KJ * Math.pow(m * v, 0.75), ro = Math.min(0.9, Math.hypot(ca.ro, cb.ro));
+    const sk = Math.min(ca.sk || 0.9, cb.sk || 0.9);              // lossy contacts push back unevenly: quick to rise, slow to let go
+    if (h.cloth || p.cloth) { tau = Math.hypot(tau, 0.0019); amp *= 0.85; ro = Math.max(ro, 0.45); if (p.cl && p.cl.snd) pat.push(p.cl.snd.id, 0.02 * Math.pow(amp, 0.6)); }   // linen in between
+    tau = clamp(tau, 5e-5, 0.02); amp = Math.min(amp, 1.2);
+    emit(imp, t, sa.id, amp, tau, ro, sk, a0, a1, a2, sa); sa.hit = 2;
+    if (B) { emit(imp, t, sb.id, amp, tau, ro, sk, b0, b1, b2, sb); sb.hit = 2; }
+    else if (wall) emit(imp, t, 8, amp, tau, ro, sk, 0.5, 0.5, h.x);
+    else tableHit(imp, t, h.x, h.z, amp, tau, ro, sk);
+  }
+
+  // ── the listener sits where the camera is ──
+  let eye = [0, 2, 6.6], fw = [0, -0.3, -1], rt = [1, 0, 0];
+  function place(x, y, z, o) { const dx = x - eye[0], dy = y - eye[1], dz = z - eye[2], d = Math.hypot(dx, dy, dz) || 1;
+    o.az = clamp(1.6 * Math.atan2(dx * rt[0] + dy * rt[1] + dz * rt[2], dx * fw[0] + dy * fw[1] + dz * fw[2]), -0.96, 0.96);
+    o.lv = clamp(REF / d, 0.45, 2); o.sd = 0.22 + 0.25 * clamp(d / REF - 1, 0, 1.5); return o; }
+  const _pl = { az: 0, lv: 1, sd: 0.25 };
+
+  // Whatever leaves the table is heard landing on the floor beneath it.
+  function fall(b) {
+    const sd = b.snd, x = b.pos[0], z = Math.max(b.pos[2], TABLE_Z + 0.3), m = b.def.mass * MU, e = sd.bounce || 0.25; let v = Math.min(12, Math.abs(b.vel[1]) || 12) * LU, t = 0.03 + 0.05 * rnd(), k = 0;
+    while (v > 0.22 && k < 6) { const vk = v, xk = x + 0.5 * k * (rnd() - 0.5);
+      later.push({ t: simNow + t, f: (imp, bod, t0) => { place(xk, -6.5, z, _pl); const lv = 0.32 * _pl.lv, c = propsAt(sd, rnd());
+        bod.push(sd.id, _pl.az, lv, 1, 0, 0, 0.5, 9, _pl.az, lv, 1, 0, 0, 0.5);
+        const mc = m * (sd.mf || 1), tau = clamp(2.87 * Math.pow(mc * mc / (c.R * Math.pow(1 / (1 / c.E + 1 / C_FLOOR.E), 2) * vk), 0.2), 5e-5, 0.02), amp = KJ * Math.pow(m * vk, 0.75);
+        emit(imp, t0, sd.id, amp, tau, 0.3, 0.8, rnd(), 0.3 + 0.7 * rnd(), rnd() * 6.28, sd); emit(imp, t0, 9, amp, tau, 0.3, 0.8, rnd(), rnd(), rnd()); } });
+      v *= e; t += 2 * v / (PHY.g * LU); k++; }
+    later.push({ t: simNow + t + 2.5, f: () => post({ c: 'free', id: sd.id }) });
+  }
+  S.gone = b => { for (const [k, p] of pairs) if (p.a === b || p.b === b) pairs.delete(k);
+    const sd = b.snd; if (!sd || sd.gen !== gen) return;
+    if (b.dead && b.pos[1] < -5 && S.tap) fall(b); else post({ c: 'free', id: sd.id, fast: true }); };
+  S.thump = () => { thump = true; };
+
+  // ── once per physics step ──
+  S.step = () => {
+    if (!S.tap) { hits.length = 0; subI = 0; return; }
+    simNow += SDT;
+    const now = S.clock ? S.clock() : ctx.currentTime; if (!(aT > now + 0.012 && aT < now + 0.11)) aT = now + 0.04;
+    const t0 = aT, hh = SDT / PHY.sub, bod = [], imp = [], con = [], cl = [], pat = []; aT += SDT;
+    const Bc = camBasis(); eye = Bc.e; fw = Bc.f; rt = Bc.r;
+    if (statGen !== gen) { statics(); statGen = gen; }
+    for (const b of PHY.bodies) { if (!b.snd) b.snd = acoustics(b); const sd = b.snd;
+      if (sd.gen !== gen) { post({ c: 'body', id: sd.id, modes: sd.modes, acc: sd.acc, nin: sd.nin }); sd.gen = gen; }
+      sd.tt = 0; sd.tc = 0; sd.nb = 0; sd.N = 0; sd.mv = 0; }
+    for (const c of PHY.cloths) if (!c.snd) c.snd = { id: ++sidN, d: null };
+
+    // collisions
+    for (const h of hits) strike(imp, pat, t0 + h.s * hh, h);
+    hits.length = 0; subI = 0;
+    if (thump) { thump = false; for (let k = 0; k < 7; k++) emit(imp, t0, 1 + k, 0.2 - 0.02 * Math.abs(k - 3), 0.007, 0.15, 0.7, 0.12 + 0.127 * k, 0.45, 0); }
+
+    // lasting contacts: rolling and scraping
+    for (const [key, p] of pairs) {
+      if (p.cloth) p.cloth--;
+      if (!(p.n > 0)) { if (gsub - p.sub > 720) pairs.delete(key); continue; }
+      const A = p.a, B = p.b, sa = A.snd, sb = B ? B.snd : null; if (!sa || (B && !sb)) { p.n = 0; p.s = 0; continue; }
+      const wmax = 3 * Math.min(A.def.mass, B ? B.def.mass : 1e9) * PHY.g * MU * LU;      // (things pressed or spawned into each other: the solver's shove is not a real load)
+      const N = Math.min(wmax, p.n / (hh * hh * PHY.sub) * MU * LU), vs = Math.min(3, p.s / p.n / hh * LU), x = p.x / p.n, y = p.y / p.n, z = p.z / p.n;
+      let nx = p.nx, ny = p.ny, nz = p.nz; const nl = Math.hypot(nx, ny, nz) || 1; nx /= nl; ny /= nl; nz /= nl;
+      let rx = A.vel[0], ry = A.vel[1], rz = A.vel[2]; if (B) { rx -= B.vel[0]; ry -= B.vel[1]; rz -= B.vel[2]; }
+      const rn = rx * nx + ry * ny + rz * nz, vt = Math.hypot(rx - rn * nx, ry - rn * ny, rz - rn * nz) * LU;
+      // only things that are really travelling roll or scrape; what trembles in place (the solver again) is silent
+      const go = clamp((Math.max(sa.sp, sb ? sb.sp : 0) - 0.2) / 0.3, 0, 1), vr = go * Math.max(0, vt - vs - 0.012), vsl = go * Math.max(0, vs - 0.012);
+      p.n = 0; p.s = 0; p.x = 0; p.y = 0; p.z = 0; p.nx = 0; p.ny = 0; p.nz = 0;
+      sa.N += N; if (sb) { sb.N += N; sa.nb++; sb.nb++; } else if (p.cloth) sa.tc = 1; else sa.tt = 1;
+      const mv = vr + vsl; if (mv > sa.mv) sa.mv = mv; if (sb && mv > sb.mv) sb.mv = mv;
+      if (vr <= 0 && vsl <= 0) continue;
+      const rg = sb ? Math.sqrt(sa.rg * sb.rg) : sa.rg, sg = sb ? Math.sqrt(sa.sg * sb.sg) : sa.sg, rl = sb ? Math.max(sa.rl, sb.rl) : sa.rl, sl = sb ? Math.max(sa.sl, sb.sl) : sa.sl;
+      let aR = KR * rg * Math.sqrt(N) * Math.pow(vr, 1.1), fR = clamp(vr / rl, 40, 5000), aS = KS * sg * Math.pow(N, 0.6) * Math.pow(vsl, 0.9), fS = clamp(vsl / sl, 150, 7000);
+      if (p.cloth) { aR *= 0.12; fR *= 0.4; aS *= 0.06; fS *= 0.5; }                      // through linen: little of it reaches the wood
+      if (aR + aS < 1e-5) continue;
+      const wa = where(A, x, y, z), a0 = wa[0], a1 = wa[1], a2 = wa[2], om = Math.hypot(A.omg[0], A.omg[1], A.omg[2]) / 6.283, fl = aR + aS > 0.004 ? 3 : 0;
+      if (B) { const wb = where(B, x, y, z); con.push(key, sa.id, sb.id, 1, 0, aR, fR, aS, fS, om, sa.wob, fl, a0, a1, a2, wb[0], wb[1], wb[2]); }
+      else if (Math.abs(nz) > 0.7 && z < WALL_Z + 0.2) con.push(key, sa.id, 8, 1, 0, aR, fR, aS, fS, om, sa.wob, fl & 1, a0, a1, a2, 0, 0, 0);
+      else { const zf = clamp((x + 4.5) / 1.5, 0, 6), i = Math.min(5, zf | 0), f = zf - i;
+        con.push(key, sa.id, 1 + i, 1 - f, 2 + i, aR, fR, aS, fS, om, sa.wob, fl, a0, a1, a2, clamp((x + 6) / 12, 0.04, 0.96), clamp((z - WALL_Z) / (TABLE_Z - WALL_Z), 0.06, 0.94), 0); }
+    }
+
+    // each body: where it is heard from, how deadened it is by what it touches, and whether its skin is crackling
+    for (const b of PHY.bodies) { const sd = b.snd, m = sd.m; place(b.pos[0], b.pos[1], b.pos[2], sd);
+      m[0] += 0.15 * (b.vel[0] - m[0]); m[1] += 0.15 * (b.vel[2] - m[1]); m[2] += 0.15 * (b.omg[0] - m[2]); m[3] += 0.15 * (b.omg[1] - m[3]); m[4] += 0.15 * (b.omg[2] - m[4]);
+      sd.sp = b.held ? 1 : Math.hypot(m[0], m[1]) + 0.5 * b.boundR * Math.hypot(m[2], m[3], m[4]); sd.mov = sd.sp > 0.35; b.go = clamp((sd.sp - 0.2) / 0.3, 0, 1);        // really travelling or turning, not trembling in place
+      if (b.w !== 0 || sd.hit) sd.damp = 1 + sd.rest * (sd.tc ? 1.8 : sd.tt ? 1 : 0) + 1.2 * Math.min(4, sd.nb) + (b.held ? 0.4 : 0) + 4 * Math.min(1, sd.mv / 0.15);      // a rubbing contact deadens too
+      if (sd.hit) sd.hit--;
+      let gr = 0, ga = 0; const G = sd.grain;
+      if (G) { const u = b.vel, q = sd.pv, jerk = b.held && G.load ? Math.hypot(u[0] - q[0], u[1] - q[1], u[2] - q[2]) : 0; q[0] = u[0]; q[1] = u[1]; q[2] = u[2];     // wicker creaks as it is swung about
+        gr = G.slide * Math.min(1, sd.mv / 0.25) + Math.min(700, G.load * jerk); if (gr < 8) gr = 0; ga = G.hit[1] * 0.15 * Math.min(1.5, 0.3 + Math.pow(sd.N, 0.4)); }
+      bod.push(sd.id, sd.az, sd.lv, sd.damp, gr, ga, sd.sd); }
+    for (let k = 1; k <= 7; k++) { place(-6 + 1.5 * k, 0, 0, _pl); bod.push(k, _pl.az, _pl.lv, 1, 0, 0, _pl.sd); }
+    place(0, 1.5, WALL_Z, _pl); bod.push(8, _pl.az, _pl.lv, 1, 0, 0, _pl.sd + 0.1);
+
+    // cloth: how much of it slid over the table, rubbed on things or on itself, and how fast its creases changed
+    for (const c of PHY.cloths) { const sd = c.snd, a2 = c.L * c.L, k = a2 / SDT;
+      let bend = 0;
+      if (!c.asleep) { const n0 = c.nSh, n1 = c.nB2, cA = c.cA, cB = c.cB, x = c.x, D = sd.d || (sd.d = new Float32Array(n1 - n0)), first = sd.d0 !== true, th = 0.002; sd.d0 = true;
+        for (let q = n0; q < n1; q++) { const a = cA[q] * 3, b = cB[q] * 3, ux = x[a] - x[b], uy = x[a + 1] - x[b + 1], uz = x[a + 2] - x[b + 2], d = Math.sqrt(ux * ux + uy * uy + uz * uz), e = Math.abs(d - D[q - n0]); D[q - n0] = d; if (e > th && !first) bend += e - th; } }
+      // …but no more than the cloth has really travelled in the last tenth of a second (area × speed), unless the thing
+      // rubbing it is itself on the move: fabric trembling under a heavy jar (the solver once more) slips all the time
+      // without going anywhere, and must not hiss
+      let tr = 0;
+      if (!c.asleep) { const x = c.x, n3 = c.n * 3; let ax = sd.ax; if (!ax) { ax = sd.ax = new Float32Array(n3); ax.set(x); }
+        for (let a = 0; a < n3; a += 3) { const dx = x[a] - ax[a], dy = x[a + 1] - ax[a + 1], dz = x[a + 2] - ax[a + 2], d2 = dx * dx + dy * dy + dz * dz; ax[a] += 0.15 * dx; ax[a + 1] += 0.15 * dy; ax[a + 2] += 0.15 * dz; if (d2 > 1.44e-4) tr += Math.sqrt(d2) - 0.012; } }
+      const cap = 1.5 * tr * a2 / 0.111, lim = v => v < cap ? v : cap;
+      const sw = lim(c.sSw * k), rub = c.sRubG * k + lim((c.sRub - c.sRubG) * k), self = lim(c.sSelf * k), cr = bend / SDT * Math.min(1, cap / 0.08), wsum = c.sSw + c.sRub + c.sSelf + 1e-9;
+      const vm = c.sSwN ? c.sSw / (c.sSwN * hh) : 0, land = c.sLand * 0.8 * a2 * CLOTH_M * MU * LU * Math.min(1, cap / 0.03);
+      let cx = (c.sSwX + c.sRubX + c.sSelfX) / wsum; if (wsum < 1e-6) cx = c.bb ? 0.5 * (c.bb[0] + c.bb[3]) : 0;
+      if (land > 2e-4) { const lx = c.sLand > 0 ? c.sLandX / c.sLand : cx; tableHit(imp, t0, lx, 0.2, KJ * Math.pow(land, 0.75), 0.034, 0.6, 1); pat.push(sd.id, 0.035 * Math.pow(land, 0.5)); }
+      c.sSw = c.sSwX = c.sSwN = c.sRub = c.sRubG = c.sRubX = c.sSelf = c.sSelfX = c.sLand = c.sLandX = 0;
+      const aSw = Math.max(0, KSW * Math.sqrt(sw) - 0.0007), aRu = Math.max(0, KRU * Math.sqrt(rub + 0.6 * self) + 0.0045 * Math.sqrt(cr * c.L) - 0.0025), crR = Math.min(3500, Math.max(0, KCR * cr - 25));
+      if (aSw + aRu < 1e-4 && crR < 4) continue;
+      place(cx, 0.1, c.bb ? 0.5 * (c.bb[2] + c.bb[5]) : 0, _pl);
+      cl.push(sd.id, _pl.az, 0.22, _pl.lv, aSw, clamp(900 + 1300 * Math.pow(vm, 0.7), 900, 3800), aRu, 3300 + 800 * Math.min(1, vm / 3), crR, 0.012 * (1 + Math.min(2, cr / 150)));
+    }
+
+    // things scheduled for later (what fell off the table)
+    for (let i = later.length - 1; i >= 0; i--) if (later[i].t <= simNow + SDT) { const L = later[i]; later.splice(i, 1); L.f(imp, bod, t0 + Math.max(0, L.t - simNow)); }
+    post({ c: 'frame', t: t0, bod, imp, con, cl, pat });
+  };
+
+  // ── starting and stopping ──
+  // Browsers only let a page make sound after the visitor has touched it, so the instrument is built on the first
+  // click or key. It runs in an AudioWorklet; where that is not to be had, the same code runs on a ScriptProcessor.
+  const note = document.getElementById('snd');
+  const tell = msg => { if (note) { note.textContent = msg; note.style.opacity = msg ? 1 : 0; } };
+  function ready() { gen++; for (const k of pairs.keys()) pairs.delete(k); S.tap = true; S.set(); tell(''); }
+  function start() {
+    if (ctx) { if (ctx.state !== 'running') ctx.resume(); S.tap = !!(node || eng); if (S.tap) tell(''); return; }
+    const AC = window.AudioContext || window.webkitAudioContext; if (!AC) { tell('This browser cannot make sound.'); return; }
+    try { ctx = new AC({ latencyHint: 'interactive' }); } catch (e) { tell('Sound could not be started.'); return; }
+    const fallback = () => { if (node || eng) return; const E = SOUND_DSP(); eng = new E(ctx.sampleRate);
+      const sp = ctx.createScriptProcessor(2048, 0, 2); sp.onaudioprocess = e => { const L = e.outputBuffer.getChannelData(0), R = e.outputBuffer.getChannelData(1);
+        for (let i = 0; i < L.length; i += 128) eng.process(L.subarray(i, i + 128), R.subarray(i, i + 128), Math.min(128, L.length - i), e.playbackTime + i / ctx.sampleRate); };
+      sp.connect(ctx.destination); S.sp = sp; ready(); };
+    if (ctx.audioWorklet && window.AudioWorkletNode) {
+      const src = '(' + SOUND_DSP.toString() + ')();', made = () => { node = new AudioWorkletNode(ctx, 'still-life', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] }); node.connect(ctx.destination); ready(); };
+      ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([src], { type: 'application/javascript' }))).then(made)           // (a page opened straight from disk may not load a blob…
+        .catch(() => ctx.audioWorklet.addModule('data:application/javascript;charset=utf-8,' + encodeURIComponent(src)).then(made)).catch(fallback);   // …but will take the same text as a data: URL)
+    } else fallback();
+    if (ctx.state !== 'running') ctx.resume();
+  }
+  S.enable = on => { if (on) start(); else { S.tap = false; if (ctx) ctx.suspend(); tell('Sound is off.'); } };
+  S.set = () => post({ c: 'set', vol: P.vol * P.vol * 2.4, room: P.room });
+  S.debug = () => ({ ctx, node, pairs: pairs.size, later: later.length });
+  S.harness = sink => { S.sink = sink; ready(); };                    // for rendering to a file without a browser
+  const wake = () => { if (P.sound && (!ctx || ctx.state !== 'running')) start(); };
+  window.addEventListener('pointerdown', wake, true); window.addEventListener('keydown', wake, true);
+  tell(P.sound ? 'Sound starts with your first click · best on headphones' : 'Sound is off.');
+  return S;
+})();
+
+// ───────────────────────────── frame loop ─────────────────────────────
+const sphFlat = new Float32Array(MAXS * 4), sphColFlat = new Float32Array(MAXS * 3), mdl = new Float32Array(16);
+const mixv = (a, b, t) => a.map((v, k) => v + (b[k] - v) * t);
+const turned = ob => { const R = ob.body.R, Q = ob.bR; let tr = 0; for (let k = 0; k < 9; k++) tr += R[k] * Q[k]; return tr < 2.975; };   // ≈ 9° since it was painted
+const DT = 1 / 60; let t0 = null, last = null, acc = 0, rr = 0;
+function simStep() {
+  simT += DT;
+  while (queue.length && queue[0].t <= simT) queue.shift().f();
+  if (carry && carry.body && carry.mode !== 'turn') { const H = carry.body.held, B = camBasis(), s = 2.4 * DT;
+    turnHeld(H, 0, 1, 0, ((keys.e ? 1 : 0) - (keys.q ? 1 : 0)) * s); turnHeld(H, B.r[0], B.r[1], B.r[2], ((keys.f ? 1 : 0) - (keys.r ? 1 : 0)) * s); }
+  physStep(DT); SND.step();
+  for (const b of PHY.bodies.filter(b => b.dead)) removeBody(b);
+  for (const c of PHY.cloths.filter(c => c.dead)) removeCloth(c);
+}
+function frame(now) {
+  if (t0 === null) t0 = now;
+  const dtR = last === null ? 0 : Math.min(0.1, (now - last) / 1000); last = now;
+  if (!P.pause) { acc += dtR; let n = 0; while (acc >= DT && n < 2) { simStep(); acc -= DT; n++; } if (acc > DT) acc = 0; }
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.max(1, Math.round(canvas.clientWidth * dpr)), h = Math.max(1, Math.round(canvas.clientHeight * dpr));
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  if (!scene || scene.w !== w || scene.h !== h) allocScene(w, h);
+
+  // repaint whatever needs it: everything after a brush setting changed, cloth while it moves, props once they have turned
+  if (dirty >= 3) { for (const k in scratch) { gl.deleteTexture(scratch[k].n); gl.deleteTexture(scratch[k].p); gl.deleteFramebuffer(scratch[k].fb); delete scratch[k]; } OBJ.forEach(allocMaps); }
+  if (dirty >= 2) OBJ.forEach(scatter);
+  const sway = P.sway ? Math.sin((now - t0) / 1000 * 0.35) * 28 : 0;
+  const la = (P.lightAz + sway) * Math.PI / 180, le = P.lightEl * Math.PI / 180;
+  const light = [Math.cos(le) * Math.sin(la), Math.sin(le), Math.cos(le) * Math.cos(la)];
+  let budget = 4; const all = dirty >= 1; dirty = 0;
+  for (let q = 0; q < OBJ.length; q++) { const ob = OBJ[(q + rr) % OBJ.length];
+    if (ob.cloth) { const mv = ob.ver !== ob.cloth.ver; updateClothMesh(ob, light); ob.ver = ob.cloth.ver; if (all || ob.needBake || mv) bake(ob); }
+    else if (all || ob.needBake) bake(ob);
+    else if (ob.body && budget > 0 && turned(ob)) { bake(ob); budget--; } }
+  rr++;
+
+  const asp = w / h, eye = camEye(), T = cam.target;
+  const mvp = mul(perspective(FOVY, asp, 0.2, 60), lookAt(eye, T));
+  const key = mixv([1, 1, 1], [1.0, 0.85, 0.62], P.warm).map(v => v * P.key);
+  const sky = mixv([1, 1, 1], [0.5, 0.66, 1.0], P.cool).map(v => v * P.amb);
+  let ns = 0;                                                // the spheres that stand in for each prop when lighting the others
+  for (const b of PHY.bodies) { b.own0 = ns; const R = b.R, p = b.pos;
+    for (const s of b.def.proxies) { if (ns >= MAXS) break; sphFlat[ns * 4] = p[0] + R[0] * s[0] + R[1] * s[1] + R[2] * s[2]; sphFlat[ns * 4 + 1] = p[1] + R[3] * s[0] + R[4] * s[1] + R[5] * s[2];
+      sphFlat[ns * 4 + 2] = p[2] + R[6] * s[0] + R[7] * s[1] + R[8] * s[2]; sphFlat[ns * 4 + 3] = s[3]; sphColFlat.set(b.pcol, ns * 3); ns++; }
+    b.ownN = ns - b.own0; }
+  const gCloth = PHY.cloths.length ? lin(PHY.cloths[0].part.col[0]) : null, gTable = lin(C_TABLE[0]);
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, scene.ms); gl.viewport(0, 0, w, h);
+  gl.clearColor(0.2, 0.25, 0.28, 0); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);
+  const p = pMesh; gl.useProgram(p);
+  gl.uniform1i(U(p, 'uTN'), 0); gl.uniform1i(U(p, 'uTC'), 1); gl.uniform1i(U(p, 'uTP'), 2);
+  gl.uniformMatrix4fv(U(p, 'uMVP'), false, mvp);
+  gl.uniform3fv(U(p, 'uLight'), light); gl.uniform3fv(U(p, 'uCam'), eye); gl.uniform3fv(U(p, 'uKey'), key); gl.uniform3fv(U(p, 'uSky'), sky);
+  gl.uniform4fv(U(p, 'uSph'), sphFlat); gl.uniform3fv(U(p, 'uSphCol'), sphColFlat); gl.uniform1i(U(p, 'uNumSph'), ns);
+  gl.uniform1f(U(p, 'uPaint'), P.paint); gl.uniform1f(U(p, 'uPosQ'), P.posQ); gl.uniform1f(U(p, 'uBounce'), P.bounce);
+  gl.uniform1f(U(p, 'uAO'), P.ao); gl.uniform1f(U(p, 'uShK'), P.shK); gl.uniform1f(U(p, 'uSat'), P.sat); gl.uniform1f(U(p, 'uExpo'), P.expo);
+  gl.uniform1i(U(p, 'uDisplay'), { final: 0, albedo: 1, bounce: 2, light: 3, normals: 4 }[P.display]);
+  for (const ob of OBJ) { const b = ob.body;
+    gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, ob.tP);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, ob.tC);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, ob.tN);
+    if (b) { const R = b.R; mdl[0] = R[0]; mdl[1] = R[3]; mdl[2] = R[6]; mdl[4] = R[1]; mdl[5] = R[4]; mdl[6] = R[7]; mdl[8] = R[2]; mdl[9] = R[5]; mdl[10] = R[8];
+      mdl[12] = b.pos[0]; mdl[13] = b.pos[1]; mdl[14] = b.pos[2]; mdl[15] = 1; gl.uniformMatrix4fv(U(p, 'uModel'), false, mdl); }
+    else gl.uniformMatrix4fv(U(p, 'uModel'), false, I4);
+    gl.uniform3fv(U(p, 'uBBmin'), ob.bbMin); gl.uniform3fv(U(p, 'uBBsize'), ob.bbSize);
+    gl.uniform3fv(U(p, 'uGround'), b ? (b.onCloth && gCloth ? gCloth : gTable) : ob.ground);
+    gl.uniform2i(U(p, 'uOwn'), b ? b.own0 : 0, b ? b.ownN : 0); gl.uniform1f(U(p, 'uSpec'), ob.spec || 0); gl.uniform1f(U(p, 'uId'), ob.id / 128);
+    gl.uniform1f(U(p, 'uTwo'), ob.cloth ? 1 : 0);
+    gl.bindVertexArray(ob.vao); gl.drawElements(gl.TRIANGLES, ob.count, gl.UNSIGNED_INT, 0);
+  }
+  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, scene.ms); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, scene.fb);
+  gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, w, h); gl.disable(gl.DEPTH_TEST);
+  gl.useProgram(pPost); gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, scene.tex);
+  gl.uniform1i(U(pPost, 'uScene'), 0); gl.uniform2f(U(pPost, 'uRes'), w, h); gl.uniform1f(U(pPost, 'uPx'), dpr);
+  const fin = P.display === 'final';
+  gl.uniform1f(U(pPost, 'uWobble'), P.wobble); gl.uniform1f(U(pPost, 'uOutline'), fin ? P.outline : 0);
+  gl.uniform1f(U(pPost, 'uLineW'), P.lineW); gl.uniform1f(U(pPost, 'uGrain'), fin ? P.grain : 0);
+  gl.bindVertexArray(emptyVAO); gl.drawArrays(gl.TRIANGLES, 0, 3); gl.bindVertexArray(null);
+  requestAnimationFrame(frame);
+}
+window.cezanne = { PHY, SND, spawn, loadScene, cam, sim: n => { for (let i = 0; i < n; i++) simStep(); } };   // handy from the console
+loadScene(SCENES[P.scene] ? P.scene : 'Apples and a napkin');
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
